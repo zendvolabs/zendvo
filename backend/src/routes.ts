@@ -1,5 +1,9 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { makeExpressHandler } from "./adapter";
+import {
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+} from "@/lib/middleware/signature_validator";
 
 // Streaming middleware to limit upload request size to 10MB without relying solely on Content-Length
 const limitUploadSize = (req: Request, res: Response, next: NextFunction) => {
@@ -63,23 +67,42 @@ import { POST as verifyDeletionOtpPost } from "./api/auth/verify-deletion-otp/ro
 // Users
 import { GET as resolveRecipientGet } from "./api/users/resolve/route";
 
+// Transactions
+import { POST as submitTransactionPost } from "@/api/transactions/submit";
+
 // Upload
 import { POST as uploadImagePost } from "./api/upload/image/route";
 
 // Gifts
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { POST as walletDepositPost } from "./api/wallet/deposit/route";
-import { validateRequestSignature } from "./lib/middleware/signature_validator";
 
 // Wallet
-import { DELETE as bankAccountDelete } from "./api/wallet/banks/route";
+import { GET as walletBalanceGet } from "./api/wallet/balance/route";
+import { POST as walletActivatePost } from "./api/wallet/activate/route";
+import {
+  DELETE as bankAccountDelete,
+  POST as linkBankAccountPost,
+} from "./api/wallet/banks/route";
 import { GET as walletTransactionsGet } from "./api/wallet/transactions/route";
 
 // Dashboard
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
+import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
 // Savings
+import { GET as savingsDashboardGet } from "./api/savings/dashboard/route";
 import { POST as savingsTrustlinePost } from "./api/savings/trustline/route";
+
+// Wallet
+import { POST as walletWithdrawPost } from "./api/wallet/withdraw";
+// Wallet trustline
+import { POST as walletUsdcTrustlinePost } from "./api/wallet/trustline";
+
+// SEP-24 Webhook
+import { POST as sep24WebhookPost } from "./api/webhooks/sep24/route";
+
+import { POST as walletRegisterPost } from "@/api/wallet/register/route";
 
 export const apiRouter = Router();
 
@@ -100,6 +123,10 @@ apiRouter.post("/api/gifts/appreciate", makeExpressHandler(giftAppreciatePost));
 apiRouter.get(
   "/api/dashboard/gifts",
   makeExpressHandler(dashboardGiftsGet),
+);
+apiRouter.get(
+  "/api/dashboard/stats",
+  makeExpressHandler(dashboardStatsGet),
 );
 
 // Authentication routes
@@ -148,14 +175,29 @@ apiRouter.post(
 // Users routes
 apiRouter.get("/api/users/resolve", makeExpressHandler(resolveRecipientGet));
 
+// Transactions routes
+apiRouter.post(
+  "/api/transactions/submit",
+  makeExpressHandler(submitTransactionPost),
+);
+
 // Wallet routes
 apiRouter.get(
   "/api/wallet/transactions",
   makeExpressHandler(walletTransactionsGet),
 );
+apiRouter.post("/api/wallet/banks", makeExpressHandler(linkBankAccountPost));
+apiRouter.post("/api/wallet/activate", makeExpressHandler(walletActivatePost));
 apiRouter.delete(
   "/api/wallet/banks/:id",
   makeExpressHandler(bankAccountDelete),
+);
+
+// SEP-24 anchor webhook listener
+apiRouter.post("/api/webhooks/sep24", makeExpressHandler(sep24WebhookPost));
+apiRouter.get(
+  "/api/wallet/balance",
+  makeExpressHandler(walletBalanceGet),
 );
 
 // Upload routes
@@ -165,8 +207,32 @@ apiRouter.post(
   makeExpressHandler(uploadImagePost),
 );
 
+// Wallet routes
+apiRouter.post(
+  "/api/wallet/withdraw",
+  validateRequestSignature,
+  makeExpressHandler(walletWithdrawPost),
+);
+apiRouter.post(
+  "/api/wallet/register",
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+  makeExpressHandler(walletRegisterPost),
+);
+
 // Savings routes
+apiRouter.get(
+  "/api/savings/dashboard",
+  makeExpressHandler(savingsDashboardGet),
+);
 apiRouter.post(
   "/api/savings/trustline",
   makeExpressHandler(savingsTrustlinePost),
+);
+
+// Wallet trustline routes
+apiRouter.post(
+  "/api/wallet/trustline/usdc",
+  validateRequestSignature,
+  makeExpressHandler(walletUsdcTrustlinePost),
 );
