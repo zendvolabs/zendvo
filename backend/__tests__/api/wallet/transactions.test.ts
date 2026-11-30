@@ -495,6 +495,57 @@ describe("GET /api/wallet/transactions", () => {
     expect(clamped.limit).toBe(100);
   });
 
+  it("preserves microsecond SQL timestamp precision when merging and paginating", async () => {
+    const sameMillisecond = new Date("2026-05-04T10:00:00.000Z");
+
+    mockState.txCount = 2;
+    mockState.txRows = [
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        type: "deposit",
+        status: "completed",
+        amount: 50,
+        currency: "USDC",
+        reference: null,
+        provider: null,
+        blockchainTxHash: null,
+        createdAt: sameMillisecond,
+        createdAtSortKey: "2026-05-04T10:00:00.000900",
+        updatedAt: sameMillisecond,
+      },
+      {
+        id: "ffffffff-ffff-4fff-bfff-ffffffffffff",
+        type: "withdrawal",
+        status: "completed",
+        amount: 25,
+        currency: "USDC",
+        reference: null,
+        provider: null,
+        blockchainTxHash: null,
+        createdAt: sameMillisecond,
+        createdAtSortKey: "2026-05-04T10:00:00.000100",
+        updatedAt: sameMillisecond,
+      },
+    ];
+    mockState.giftCount = 0;
+    mockState.giftRows = [];
+
+    const page1Res = await requestTransactions("page=1&limit=1");
+    expect(page1Res.status).toBe(200);
+    const page1 = await page1Res.json();
+    expect(page1.items.map((item: { id: string }) => item.id)).toEqual([
+      "11111111-1111-4111-8111-111111111111",
+    ]);
+    expect(page1.items[0]).not.toHaveProperty("createdAtSortKey");
+
+    const page2Res = await requestTransactions("page=2&limit=1");
+    expect(page2Res.status).toBe(200);
+    const page2 = await page2Res.json();
+    expect(page2.items.map((item: { id: string }) => item.id)).toEqual([
+      "ffffffff-ffff-4fff-bfff-ffffffffffff",
+    ]);
+  });
+
   it("returns 500 when the database query fails", async () => {
     jest.spyOn(console, "error").mockImplementation(() => {});
     mockState.throwError = new Error("db unreachable");

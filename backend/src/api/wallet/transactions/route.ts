@@ -119,8 +119,25 @@ function getTransactionDirection(
   return "debit";
 }
 
-function toTimestamp(value: Date | string): number {
-  return value instanceof Date ? value.getTime() : new Date(value).getTime();
+function toSortableTimestamp(
+  value: Date | string,
+  sortKey?: string | null,
+): string {
+  if (typeof sortKey === "string" && sortKey.length > 0) {
+    return sortKey;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return date.toISOString().replace(/Z$/, "000");
+}
+
+function compareDesc(a: string, b: string): number {
+  if (a === b) return 0;
+  return b > a ? 1 : -1;
+}
+
+interface SortableWalletTransaction {
+  item: WalletTransactionItem;
+  createdAtSortKey: string;
 }
 
 export async function GET(request: NextRequest) {
@@ -199,7 +216,7 @@ export async function GET(request: NextRequest) {
 
     const fetchTransactions = async (): Promise<{
       total: number;
-      items: WalletTransactionItem[];
+      items: SortableWalletTransaction[];
     }> => {
       const conditions: SQL[] = [eq(transactions.userId, userId)];
 
@@ -233,6 +250,7 @@ export async function GET(request: NextRequest) {
             provider: transactions.provider,
             blockchainTxHash: transactions.blockchainTxHash,
             createdAt: transactions.createdAt,
+            createdAtSortKey: sql<string>`to_char(${transactions.createdAt}, 'YYYY-MM-DD"T"HH24:MI:SS.US')`,
             updatedAt: transactions.updatedAt,
           })
           .from(transactions)
@@ -242,25 +260,31 @@ export async function GET(request: NextRequest) {
           .offset(fetchOffset),
       ]);
 
-      const mapped: WalletTransactionItem[] = rows.map((row) => {
+      const mapped: SortableWalletTransaction[] = rows.map((row) => {
         const normalizedType = normalizeTransactionType(row.type);
         return {
-          id: row.id,
-          source: "transaction",
-          type: normalizedType,
-          direction: getTransactionDirection(normalizedType),
-          status: normalizeTransactionStatus(row.status),
-          rawStatus: row.status,
-          amount: row.amount,
-          fee: 0,
-          currency: row.currency,
-          reference: row.reference,
-          provider: row.provider,
-          blockchainTxHash: row.blockchainTxHash,
-          message: null,
-          counterparty: null,
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
+          createdAtSortKey: toSortableTimestamp(
+            row.createdAt,
+            row.createdAtSortKey,
+          ),
+          item: {
+            id: row.id,
+            source: "transaction",
+            type: normalizedType,
+            direction: getTransactionDirection(normalizedType),
+            status: normalizeTransactionStatus(row.status),
+            rawStatus: row.status,
+            amount: row.amount,
+            fee: 0,
+            currency: row.currency,
+            reference: row.reference,
+            provider: row.provider,
+            blockchainTxHash: row.blockchainTxHash,
+            message: null,
+            counterparty: null,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+          },
         };
       });
 
@@ -272,7 +296,7 @@ export async function GET(request: NextRequest) {
 
     const fetchGifts = async (): Promise<{
       total: number;
-      items: WalletTransactionItem[];
+      items: SortableWalletTransaction[];
     }> => {
       const sender = alias(users, "sender");
       const recipient = alias(users, "recipient");
@@ -319,6 +343,7 @@ export async function GET(request: NextRequest) {
             senderName: gifts.senderName,
             senderAvatar: gifts.senderAvatar,
             createdAt: gifts.createdAt,
+            createdAtSortKey: sql<string>`to_char(${gifts.createdAt}, 'YYYY-MM-DD"T"HH24:MI:SS.US')`,
             updatedAt: gifts.updatedAt,
             senderUserName: sender.name,
             senderUsername: sender.username,
@@ -336,7 +361,7 @@ export async function GET(request: NextRequest) {
           .offset(fetchOffset),
       ]);
 
-      const mapped: WalletTransactionItem[] = rows.map((row) => {
+      const mapped: SortableWalletTransaction[] = rows.map((row) => {
         const isSent =
           typeFilter === "gift_sent" ||
           (typeFilter !== "gift_received" && row.senderId === userId);
@@ -364,22 +389,28 @@ export async function GET(request: NextRequest) {
         }
 
         return {
-          id: row.id,
-          source: "gift",
-          type: itemType,
-          direction: isSent ? "debit" : "credit",
-          status: normalizeGiftStatus(row.status),
-          rawStatus: row.status,
-          amount: row.amount,
-          fee: row.fee,
-          currency: row.currency,
-          reference: row.paymentReference ?? row.transactionId ?? null,
-          provider: row.paymentProvider ?? null,
-          blockchainTxHash: row.blockchainTxHash ?? null,
-          message: row.message ?? null,
-          counterparty,
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
+          createdAtSortKey: toSortableTimestamp(
+            row.createdAt,
+            row.createdAtSortKey,
+          ),
+          item: {
+            id: row.id,
+            source: "gift",
+            type: itemType,
+            direction: isSent ? "debit" : "credit",
+            status: normalizeGiftStatus(row.status),
+            rawStatus: row.status,
+            amount: row.amount,
+            fee: row.fee,
+            currency: row.currency,
+            reference: row.paymentReference ?? row.transactionId ?? null,
+            provider: row.paymentProvider ?? null,
+            blockchainTxHash: row.blockchainTxHash ?? null,
+            message: row.message ?? null,
+            counterparty,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+          },
         };
       });
 
@@ -392,10 +423,16 @@ export async function GET(request: NextRequest) {
     const [txResult, giftResult] = await Promise.all([
       queryTransactions
         ? fetchTransactions()
-        : Promise.resolve({ total: 0, items: [] as WalletTransactionItem[] }),
+        : Promise.resolve({
+            total: 0,
+            items: [] as SortableWalletTransaction[],
+          }),
       queryGifts
         ? fetchGifts()
-        : Promise.resolve({ total: 0, items: [] as WalletTransactionItem[] }),
+        : Promise.resolve({
+            total: 0,
+            items: [] as SortableWalletTransaction[],
+          }),
     ]);
 
     const total = txResult.total + giftResult.total;
@@ -403,15 +440,18 @@ export async function GET(request: NextRequest) {
 
     let items: WalletTransactionItem[];
     if (singleSource) {
-      items = queryTransactions ? txResult.items : giftResult.items;
+      items = (queryTransactions ? txResult.items : giftResult.items).map(
+        (entry) => entry.item,
+      );
     } else {
       items = [...txResult.items, ...giftResult.items]
         .sort((a, b) => {
-          const timeDiff = toTimestamp(b.createdAt) - toTimestamp(a.createdAt);
+          const timeDiff = compareDesc(a.createdAtSortKey, b.createdAtSortKey);
           if (timeDiff !== 0) return timeDiff;
-          return b.id.localeCompare(a.id);
+          return compareDesc(a.item.id, b.item.id);
         })
-        .slice(offset, offset + limit);
+        .slice(offset, offset + limit)
+        .map((entry) => entry.item);
     }
 
     return NextResponse.json({
