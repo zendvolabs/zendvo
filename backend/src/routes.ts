@@ -84,6 +84,7 @@ import {
   DELETE as bankAccountDelete,
   POST as linkBankAccountPost,
 } from "./api/wallet/banks/route";
+import { GET as walletTransactionsGet } from "./api/wallet/transactions/route";
 
 // Dashboard
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
@@ -95,7 +96,6 @@ import { POST as savingsTrustlinePost } from "./api/savings/trustline/route";
 
 // Wallet
 import { POST as walletWithdrawPost } from "./api/wallet/withdraw";
-import { validateRequestSignature } from "./lib/middleware/signature_validator";
 // Wallet trustline
 import { POST as walletUsdcTrustlinePost } from "./api/wallet/trustline";
 
@@ -182,6 +182,10 @@ apiRouter.post(
 );
 
 // Wallet routes
+apiRouter.get(
+  "/api/wallet/transactions",
+  makeExpressHandler(walletTransactionsGet),
+);
 apiRouter.post("/api/wallet/banks", makeExpressHandler(linkBankAccountPost));
 apiRouter.post("/api/wallet/activate", makeExpressHandler(walletActivatePost));
 apiRouter.delete(
@@ -208,6 +212,7 @@ apiRouter.post(
   "/api/wallet/withdraw",
   validateRequestSignature,
   makeExpressHandler(walletWithdrawPost),
+);
 apiRouter.post(
   "/api/wallet/register",
   useSubmittedStellarAddressForSignature,
