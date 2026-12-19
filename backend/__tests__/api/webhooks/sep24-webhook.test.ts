@@ -20,6 +20,11 @@ jest.mock("@/lib/stellar/webhook_signature", () => ({
 jest.mock("@/server/services/webhookService", () => ({
   processSep24Webhook: jest.fn(),
   enqueueWebhookRetry: jest.fn(),
+  // Pure helper — use the real implementation so the route's envelope
+  // unwrapping is exercised by these tests.
+  extractSep24Transaction:
+    jest.requireActual("@/server/services/webhookService")
+      .extractSep24Transaction,
 }));
 
 import { verifyWebhookSignature } from "@/lib/stellar/webhook_signature";
@@ -100,11 +105,29 @@ describe("POST /api/webhooks/sep24", () => {
     expect(json.detail).toContain("Invalid JSON");
   });
 
+  it.each(["null", "[]", '"hello"', "123"])(
+    "returns 400 when JSON body is not an object (%s)",
+    async (rawJson) => {
+      const req = new NextRequest("http://localhost/api/webhooks/sep24", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "localhost" },
+        body: rawJson,
+      });
+
+      const res = await POST(req);
+      const json = await res.json();
+
+      expect(res.status).toBe(400);
+      expect(json.title).toBe("Bad Request");
+      expect(json.detail).toContain("Invalid JSON");
+      expect(mockProcess).not.toHaveBeenCalled();
+    },
+  );
+
   // ── Signature verification ──────────────────────────────────────────────
 
-  it("returns 401 when signature is invalid (production)", async () => {
-    process.env.NODE_ENV = "production";
-    process.env.SEP24_ANCHOR_SIGNING_KEY = "GANK22...SIGNING_KEY";
+  it("returns 401 when signature is invalid", async () => {
+    process.env.SEP24_ANCHOR_SIGNING_KEY = "GANK22UVLM5TQ7LN3K7OZ3GJDYBDYXMX6RVIRZOS3HX2U7SAQ5YJPXLY";
 
     mockVerify.mockReturnValue({
       valid: false,
@@ -197,6 +220,47 @@ describe("POST /api/webhooks/sep24", () => {
     expect(json.message).toBe("Webhook processed");
   });
 
+  // ── SEP-24 envelope ─────────────────────────────────────────────────────
+
+  it("unwraps the { transaction } envelope before processing", async () => {
+    process.env.SEP24_ANCHOR_SIGNING_KEY = "SIGNING_KEY";
+
+    mockVerify.mockReturnValue({ valid: true });
+    mockProcess.mockResolvedValue({ processed: true });
+
+    const res = await POST(makeRequest({ transaction: SAMPLE_PAYLOAD }));
+    const json = await res.json();
+
+    expect(res.status).toBe(200);
+    // The service receives the transaction itself, not the envelope.
+    expect(mockProcess).toHaveBeenCalledWith(SAMPLE_PAYLOAD);
+    // Signature verification still ran over the untouched raw body.
+    expect(mockVerify.mock.calls[0][2]).toBe(
+      JSON.stringify({ transaction: SAMPLE_PAYLOAD }),
+    );
+  });
+
+  it("enqueues the unwrapped transaction when an enveloped callback fails", async () => {
+    process.env.SEP24_ANCHOR_SIGNING_KEY = "SIGNING_KEY";
+
+    mockVerify.mockReturnValue({ valid: true });
+    mockProcess.mockResolvedValue({
+      processed: false,
+      error: "Missing transaction id in payload",
+    });
+    mockEnqueue.mockResolvedValue(undefined as never);
+
+    const res = await POST(makeRequest({ transaction: SAMPLE_PAYLOAD }));
+    const json = await res.json();
+
+    expect(res.status).toBe(422);
+    expect(mockEnqueue).toHaveBeenCalledWith(
+      "sep24_transaction",
+      SAMPLE_PAYLOAD,
+      "Missing transaction id in payload",
+    );
+  });
+
   // ── Processing failure ──────────────────────────────────────────────────
 
   it("returns 422 when processing fails and enqueues for retry", async () => {
@@ -207,7 +271,7 @@ describe("POST /api/webhooks/sep24", () => {
       processed: false,
       error: "Invalid transaction kind: transfer",
     });
-    mockEnqueue.mockResolvedValue(undefined);
+    mockEnqueue.mockResolvedValue(undefined as never);
 
     const res = await POST(makeRequest(SAMPLE_PAYLOAD));
     const json = await res.json();
@@ -221,14 +285,12 @@ describe("POST /api/webhooks/sep24", () => {
     );
   });
 
-  // ── Error handling ──────────────────────────────────────────────────────
-
-  it("returns 500 and enqueues retry when an unexpected error occurs", async () => {
+  it("returns 500 and enqueues for retry on unexpected errors", async () => {
     process.env.SEP24_ANCHOR_SIGNING_KEY = "SIGNING_KEY";
 
     mockVerify.mockReturnValue({ valid: true });
-    mockProcess.mockRejectedValue(new Error("Database connection lost"));
-    mockEnqueue.mockResolvedValue(undefined);
+    mockProcess.mockRejectedValue(new Error("database down"));
+    mockEnqueue.mockResolvedValue(undefined as never);
 
     const res = await POST(makeRequest(SAMPLE_PAYLOAD));
     const json = await res.json();
@@ -238,65 +300,7 @@ describe("POST /api/webhooks/sep24", () => {
     expect(mockEnqueue).toHaveBeenCalledWith(
       "sep24_transaction",
       SAMPLE_PAYLOAD,
-      "Database connection lost",
+      "database down",
     );
-  });
-
-  // ── Edge cases ──────────────────────────────────────────────────────────
-
-  it("handles X-Stellar-Signature header (deprecated but still supported)", async () => {
-    process.env.SEP24_ANCHOR_SIGNING_KEY = "SIGNING_KEY";
-
-    mockVerify.mockReturnValue({ valid: true });
-    mockProcess.mockResolvedValue({ processed: true });
-
-    const req = makeRequest(SAMPLE_PAYLOAD, {
-      "x-stellar-signature": "t=1234567890, s=deprecated_header",
-    });
-
-    const res = await POST(req);
-
-    expect(res.status).toBe(200);
-    expect(mockVerify).toHaveBeenCalledWith(
-      "t=1234567890, s=deprecated_header",
-      expect.any(String),
-      expect.any(String),
-      "SIGNING_KEY",
-    );
-  });
-
-  it("works when no signature headers are present (development mode)", async () => {
-    process.env.NODE_ENV = "development";
-    delete process.env.SEP24_ANCHOR_SIGNING_KEY;
-
-    mockProcess.mockResolvedValue({ processed: true });
-
-    const req = new NextRequest("http://localhost/api/webhooks/sep24", {
-      method: "POST",
-      headers: { "content-type": "application/json", host: "localhost" },
-      body: JSON.stringify(SAMPLE_PAYLOAD),
-    });
-
-    const res = await POST(req);
-    const json = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(json.success).toBe(true);
-  });
-
-  it("uses custom host header when present", async () => {
-    process.env.SEP24_ANCHOR_SIGNING_KEY = "SIGNING_KEY";
-
-    mockVerify.mockReturnValue({ valid: true });
-    mockProcess.mockResolvedValue({ processed: true });
-
-    const req = makeRequest(SAMPLE_PAYLOAD, {
-      host: "wallet.example.com",
-      signature: "t=999, s=sig",
-    });
-
-    await POST(req);
-
-    expect(mockVerify.mock.calls[0][1]).toBe("wallet.example.com");
   });
 });

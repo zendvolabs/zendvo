@@ -1,227 +1,197 @@
 import { NextRequest } from "next/server";
 import { GET } from "@/api/savings/dashboard/route";
-import { getAuthPayload } from "@/lib/auth-session";
 import { db } from "@/lib/db";
-import { DefindexService, DefindexServiceError, type VaultBalance } from "@/lib/services/defindex_service";
+import { getAuthPayload } from "@/lib/auth-session";
+import {
+  DefindexServiceError,
+  getVaultDashboardMetrics,
+} from "@/lib/services/defindex_service";
 
-jest.mock("@/lib/auth-session", () => ({ getAuthPayload: jest.fn() }));
-
-jest.mock("@stellar/stellar-sdk", () => {
-  const actual = jest.requireActual("@stellar/stellar-sdk");
-  return {
-    ...actual,
-    StrKey: {
-      ...actual.StrKey,
-      isValidContract: jest.fn((value: string) => typeof value === "string" && value.startsWith("C")),
-    },
-  };
-});
+const mockFindFirst = jest.fn();
+const mockFindMany = jest.fn();
 
 jest.mock("@/lib/db", () => ({
   db: {
-    query: { users: { findFirst: jest.fn() } },
-    select: jest.fn(),
+    query: {
+      users: { findFirst: (...args: unknown[]) => mockFindFirst(...args) },
+      savingsHistory: { findMany: (...args: unknown[]) => mockFindMany(...args) },
+    },
   },
+}));
+
+jest.mock("@/lib/auth-session", () => ({
+  getAuthPayload: jest.fn(),
 }));
 
 jest.mock("@/lib/services/defindex_service", () => {
   const actual = jest.requireActual("@/lib/services/defindex_service");
   return {
     ...actual,
-    DefindexService: {
-      ...actual.DefindexService,
-      getVaultBalance: jest.fn(),
-      estimateApy: jest.fn(),
-    },
+    getVaultDashboardMetrics: jest.fn(),
   };
 });
 
-const auth = getAuthPayload as jest.Mock;
-const getVaultBalance = DefindexService.getVaultBalance as jest.Mock;
-const mockFindFirst = db.query.users.findFirst as jest.Mock;
-const mockOrderBy = jest.fn();
-const mockWhere = jest.fn(() => ({ orderBy: mockOrderBy }));
-const mockFrom = jest.fn(() => ({ where: mockWhere }));
+const STELLAR_ADDRESS =
+  "GDWF77422SKLZTBQT77BQEQLCIQY6PFTFZX5OFJTLAFFWJ2PK5WBOZAN";
+const VAULT_CONTRACT_ID =
+  "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR";
 
-(db.select as jest.Mock).mockReturnValue({ from: mockFrom });
-
-const ADDRESS = "GDWF77422SKLZTBQT77BQEQLCIQY6PFTFZX5OFJTLAFFWJ2PK5WBOZAN";
-const VAULT_A = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const VAULT_B = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-
-function request(url = "http://localhost/api/savings/dashboard") {
-  return new NextRequest(url, { method: "GET" });
-}
-
-function vault(contractId: string, underlying = "52500000", shares = "500000000"): VaultBalance {
-  return {
-    userAddress: ADDRESS,
-    contractId,
-    rawUserBalance: shares,
-    userBalance: "50.0000000",
-    rawSharePrice: "10500000",
-    sharePrice: "1.0500000",
-    rawUnderlyingUsdc: underlying,
-    underlyingUsdc: "5.2500000",
-    rawTotalSupply: "10000000000",
-    rawTotalManagedFunds: "10500000000",
-    rpcUrl: "https://soroban-testnet.stellar.org",
-    apy: {
-      rate: 0.0825,
-      formatted: "8.25%",
-      isEstimated: true,
-      methodology: "test",
-    },
-    fetchedAt: "2026-10-21T12:00:00.000Z",
-  };
-}
-
-function setUser(overrides: Record<string, unknown> = {}) {
-  mockFindFirst.mockResolvedValue({
-    id: "user-1",
-    stellarAddress: ADDRESS,
-    vaultContractId: VAULT_A,
-    savingsStatus: "active",
-    savingsBalance: 5.25,
-    ...overrides,
+const makeRequest = () =>
+  new NextRequest("http://localhost/api/savings/dashboard", {
+    method: "GET",
+    headers: { authorization: "Bearer token" },
   });
-}
 
 describe("GET /api/savings/dashboard", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockOrderBy.mockResolvedValue([]);
-    delete process.env.DEFINDEX_VAULT_CONTRACT_ID;
+    (getAuthPayload as jest.Mock).mockResolvedValue({
+      userId: "user-1",
+      email: "user@example.com",
+      role: "user",
+    });
+    mockFindFirst.mockResolvedValue({
+      id: "user-1",
+      stellarAddress: STELLAR_ADDRESS,
+      vaultContractId: VAULT_CONTRACT_ID,
+    });
+    mockFindMany.mockResolvedValue([
+      {
+        id: "history-1",
+        vaultContractId: VAULT_CONTRACT_ID,
+        type: "deposit",
+        status: "completed",
+        amount: 100,
+        currency: "USDC",
+        transactionHash: "hash-1",
+        sharePrice: 1.02,
+        sharesBalance: 98.04,
+        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      },
+      {
+        id: "history-2",
+        vaultContractId: VAULT_CONTRACT_ID,
+        type: "yield_claim",
+        status: "completed",
+        amount: 2,
+        currency: "USDC",
+        transactionHash: "hash-2",
+        sharePrice: 1.05,
+        sharesBalance: 98.04,
+        createdAt: new Date("2026-07-01T00:00:00.000Z"),
+      },
+    ]);
+    (getVaultDashboardMetrics as jest.Mock).mockResolvedValue({
+      vaultBalance: 102.94,
+      shareBalance: 98.04,
+      sharePrice: 1.05,
+      apy: { rate: 6.12, formatted: "6.12%" },
+    });
   });
 
-  it("requires authentication", async () => {
-    auth.mockResolvedValue(null);
+  it("returns 401 when the request is unauthenticated", async () => {
+    (getAuthPayload as jest.Mock).mockResolvedValue(null);
 
-    const response = await GET(request());
+    const res = await GET(makeRequest());
+    const json = await res.json();
 
-    expect(response.status).toBe(401);
-    expect((await response.json()).detail).toBe("Authentication required");
+    expect(res.status).toBe(401);
+    expect(json.title).toBe("Unauthorized");
     expect(mockFindFirst).not.toHaveBeenCalled();
   });
 
-  it("returns the verified balance, shares, APY, and recent history", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    setUser();
-    mockOrderBy.mockResolvedValue([
-      {
-        id: "history-1",
-        userId: "user-1",
-        vaultContractId: VAULT_A,
-        type: "deposit",
-        status: "completed",
-        amount: 5.25,
-        currency: "USDC",
-        transactionHash: "a".repeat(64),
-        sharePrice: 1,
-        sharesBalance: 5,
-        createdAt: new Date("2026-10-20T12:00:00.000Z"),
-        updatedAt: new Date("2026-10-20T12:00:00.000Z"),
-        errorMessage: null,
-        sharesToBurn: null,
-      },
-    ]);
-    getVaultBalance.mockResolvedValue(vault(VAULT_A));
+  it("returns 404 when the authenticated user does not exist", async () => {
+    mockFindFirst.mockResolvedValue(undefined);
 
-    const body = await (await GET(request())).json();
+    const res = await GET(makeRequest());
 
-    expect(body.success).toBe(true);
-    expect(body.totalBalanceUsdc).toBe("5.2500000");
-    expect(body.sharesBalance).toBe("50.0000000");
-    expect(body.totalYieldEarned).toBeNull();
-    expect(body.currentApy).toBe(0.0825);
-    expect(body.recentTransactions[0]).toMatchObject({
-      type: "deposit",
-      amountUsdc: "5.25",
-      amountUnit: "usdc",
+    expect(res.status).toBe(404);
+  });
+
+  it("returns 400 when the user has no Stellar address", async () => {
+    mockFindFirst.mockResolvedValue({
+      id: "user-1",
+      stellarAddress: null,
+      vaultContractId: VAULT_CONTRACT_ID,
     });
-    expect(getVaultBalance).toHaveBeenCalledWith(
-      ADDRESS,
-      VAULT_A,
-      expect.objectContaining({ skipCache: false }),
+
+    const res = await GET(makeRequest());
+
+    expect(res.status).toBe(400);
+  });
+
+  it("returns 503 when no vault is configured", async () => {
+    mockFindFirst.mockResolvedValue({
+      id: "user-1",
+      stellarAddress: STELLAR_ADDRESS,
+      vaultContractId: null,
+    });
+
+    const res = await GET(makeRequest());
+
+    expect(res.status).toBe(503);
+    expect(getVaultDashboardMetrics).not.toHaveBeenCalled();
+  });
+
+  it("returns dashboard metrics and recent savings transactions", async () => {
+    const res = await GET(makeRequest());
+    const json = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(json.success).toBe(true);
+    expect(json.vaultBalance).toBe(102.94);
+    expect(json.shareBalance).toBe(98.04);
+    expect(json.sharePrice).toBe(1.05);
+    expect(json.apy).toEqual({ rate: 6.12, formatted: "6.12%" });
+    expect(json.data).toEqual({
+      vaultBalance: 102.94,
+      shareBalance: 98.04,
+      sharePrice: 1.05,
+      apy: { rate: 6.12, formatted: "6.12%" },
+      transactions: expect.any(Array),
+    });
+    expect(json.transactions).toHaveLength(2);
+    expect(json.transactions[0]).toEqual({
+      id: "history-1",
+      type: "deposit",
+      status: "completed",
+      amount: 100,
+      currency: "USDC",
+      transactionHash: "hash-1",
+      sharePrice: 1.02,
+      sharesBalance: 98.04,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(getVaultDashboardMetrics).toHaveBeenCalledWith({
+      vaultAddress: VAULT_CONTRACT_ID,
+      stellarAddress: STELLAR_ADDRESS,
+      sharePriceHistory: [
+        { sharePrice: 1.02, recordedAt: new Date("2026-01-01T00:00:00.000Z") },
+        { sharePrice: 1.05, recordedAt: new Date("2026-07-01T00:00:00.000Z") },
+      ],
+    });
+  });
+
+  it("maps a DeFindex service failure to a problem response", async () => {
+    (getVaultDashboardMetrics as jest.Mock).mockRejectedValue(
+      new DefindexServiceError("DeFindex is unavailable.", 502, "UPSTREAM_ERROR"),
     );
+
+    const res = await GET(makeRequest());
+    const json = await res.json();
+
+    expect(res.status).toBe(502);
+    expect(json.title).toBe("Bad Gateway");
+    expect(json.detail).toBe("DeFindex is unavailable.");
   });
 
-  it("does not claim an earned yield value when the ledger cannot establish one", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    setUser();
-    getVaultBalance.mockResolvedValue(vault(VAULT_A));
+  it("returns 500 for unexpected failures without leaking details", async () => {
+    (getVaultDashboardMetrics as jest.Mock).mockRejectedValue(new Error("boom"));
 
-    const body = await (await GET(request())).json();
+    const res = await GET(makeRequest());
+    const json = await res.json();
 
-    expect(body.totalYieldEarned).toBeNull();
-    expect(body.data.apyInfo).toBeDefined();
-  });
-
-  it("parses refresh strictly and bypasses the Defindex cache only for true", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    setUser();
-    getVaultBalance.mockResolvedValue(vault(VAULT_A));
-
-    expect((await GET(request("http://localhost/api/savings/dashboard?refresh=false"))).status).toBe(200);
-    expect(getVaultBalance).toHaveBeenCalledWith(ADDRESS, VAULT_A, expect.objectContaining({ skipCache: false }));
-
-    getVaultBalance.mockClear();
-    expect((await GET(request("http://localhost/api/savings/dashboard?refresh=true"))).status).toBe(200);
-    expect(getVaultBalance).toHaveBeenCalledWith(ADDRESS, VAULT_A, expect.objectContaining({ skipCache: true }));
-  });
-
-  it("rejects malformed refresh values and unlinked vaults", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    setUser();
-
-    const malformed = await GET(request("http://localhost/api/savings/dashboard?refresh=yes"));
-    expect(malformed.status).toBe(400);
-
-    const unlinked = await GET(request(`http://localhost/api/savings/dashboard?vaultContractId=${VAULT_B}`));
-    expect(unlinked.status).toBe(403);
-    expect((await unlinked.json()).detail).toContain("not linked");
-    expect(getVaultBalance).not.toHaveBeenCalled();
-  });
-
-  it("aggregates linked vault balances but leaves aggregate APY unavailable", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    setUser({ vaultContractId: null });
-    mockOrderBy.mockResolvedValue([
-      { vaultContractId: VAULT_A, type: "deposit", status: "completed", sharePrice: null, createdAt: new Date() },
-      { vaultContractId: VAULT_B, type: "deposit", status: "completed", sharePrice: null, createdAt: new Date() },
-    ]);
-    getVaultBalance
-      .mockResolvedValueOnce(vault(VAULT_A, "52500000", "500000000"))
-      .mockResolvedValueOnce(vault(VAULT_B, "25000000", "250000000"));
-
-    const body = await (await GET(request())).json();
-
-    expect(body.totalBalanceUsdc).toBe("7.7500000");
-    expect(body.sharesBalance).toBe("75.0000000");
-    expect(body.currentApy).toBeNull();
-    expect(body.data.vaults).toHaveLength(2);
-  });
-
-  it("maps Defindex upstream failures without exposing internal details", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    setUser();
-    getVaultBalance.mockRejectedValue(new DefindexServiceError("rpc secret", "upstream"));
-
-    const response = await GET(request());
-    const body = await response.json();
-
-    expect(response.status).toBe(502);
-    expect(body.detail).not.toContain("rpc secret");
-  });
-
-  it("returns a stable error when the database query fails", async () => {
-    auth.mockResolvedValue({ userId: "user-1" });
-    mockFindFirst.mockRejectedValue(new Error("database unavailable"));
-
-    const response = await GET(request());
-    const body = await response.json();
-
-    expect(response.status).toBe(500);
-    expect(body.detail).toBe("Failed to retrieve savings dashboard data");
+    expect(res.status).toBe(500);
+    expect(json.detail).toBe("Failed to retrieve the savings dashboard.");
   });
 });

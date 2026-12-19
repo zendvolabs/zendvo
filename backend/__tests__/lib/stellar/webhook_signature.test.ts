@@ -1,172 +1,96 @@
+import { Keypair } from "@stellar/stellar-sdk";
 import { verifyWebhookSignature } from "@/lib/stellar/webhook_signature";
-
-// ── Mock the Stellar SDK Keypair ──────────────────────────────────────────────
-
-jest.mock("@stellar/stellar-sdk", () => {
-  let shouldVerify = true;
-
-  return {
-    Keypair: {
-      fromPublicKey: jest.fn(() => ({
-        verify: jest.fn((_data: Uint8Array, sig: Uint8Array) => {
-          // Return controlled result; sig length > 0 = valid, empty = invalid
-          if (sig.length === 0) return false;
-          return shouldVerify;
-        }),
-      })),
-    },
-    __setShouldVerify: (val: boolean) => {
-      shouldVerify = val;
-    },
-  };
-});
-
-const { __setShouldVerify } = require("@stellar/stellar-sdk") as {
-  __setShouldVerify: (val: boolean) => void;
-};
-
-// ── Tests ──────────────────────────────────────────────────────────────────────
 
 describe("verifyWebhookSignature", () => {
   const HOST = "wallet.example.com";
   const BODY = '{"id":"tx-1","status":"completed"}';
-  const SIGNING_KEY = "GANK22UVLM5TQ7LN3K7OZ3GJDYBDYXMX6RVIRZOS3HX2U7SAQ5YJPXLY";
   const NOW = 1_700_000_000;
 
-  beforeEach(() => {
-    jest.clearAllMocks();
-    __setShouldVerify(true);
-  });
+  // The anchor's real Ed25519 keypair — tests sign with the secret key and
+  // verify against the public key, exactly like a production callback.
+  const anchor = Keypair.random();
+  const otherAnchor = Keypair.random();
 
-  it("returns valid for a correct signature", () => {
-    const sig = "dGVzdHNpZw=="; // base64("testsig") — non-empty = passes mock
-    const header = `t=${NOW}, s=${sig}`;
+  function signHeader(
+    signer: Keypair,
+    timestamp: number,
+    host: string,
+    body: string,
+  ): string {
+    const payload = `${timestamp}.${host}.${body}`;
+    const signature = signer
+      .sign(Buffer.from(payload, "utf-8"))
+      .toString("base64");
+    return `t=${timestamp}, s=${signature}`;
+  }
 
-    const result = verifyWebhookSignature(header, HOST, BODY, SIGNING_KEY, NOW);
+  it("returns valid for a correct signature and fresh timestamp", () => {
+    const header = signHeader(anchor, NOW, HOST, BODY);
+
+    const result = verifyWebhookSignature(
+      header,
+      HOST,
+      BODY,
+      anchor.publicKey(),
+      NOW,
+    );
 
     expect(result.valid).toBe(true);
     expect(result.error).toBeUndefined();
   });
 
-  it("returns invalid when Signature header is null", () => {
-    const result = verifyWebhookSignature(null, HOST, BODY, SIGNING_KEY, NOW);
-
-    expect(result.valid).toBe(false);
-    expect(result.error).toContain("Missing Signature header");
-  });
-
-  it("returns invalid when Signature header is undefined", () => {
-    const result = verifyWebhookSignature(
-      undefined,
-      HOST,
-      BODY,
-      SIGNING_KEY,
-      NOW,
-    );
-
-    expect(result.valid).toBe(false);
-    expect(result.error).toContain("Missing Signature header");
-  });
-
-  it("returns invalid for malformed header (no comma)", () => {
-    const result = verifyWebhookSignature(
-      "invalidheader",
-      HOST,
-      BODY,
-      SIGNING_KEY,
-      NOW,
-    );
-
-    expect(result.valid).toBe(false);
-    expect(result.error).toContain("Malformed Signature header");
-  });
-
-  it("returns invalid for header missing timestamp", () => {
-    const result = verifyWebhookSignature(
-      "s=abc123",
-      HOST,
-      BODY,
-      SIGNING_KEY,
-      NOW,
-    );
-
-    expect(result.valid).toBe(false);
-    expect(result.error).toContain("Malformed Signature header");
-  });
-
-  it("returns invalid for header missing signature value", () => {
-    const result = verifyWebhookSignature(
-      `t=${NOW}`,
-      HOST,
-      BODY,
-      SIGNING_KEY,
-      NOW,
-    );
-
-    expect(result.valid).toBe(false);
-    expect(result.error).toContain("Malformed Signature header");
-  });
-
-  it("returns invalid when timestamp is too old", () => {
-    const oldTimestamp = NOW - 300; // 5 minutes ago
-    const sig = "dGVzdHNpZw==";
-    const header = `t=${oldTimestamp}, s=${sig}`;
+  it("accepts a timestamp exactly at the 2 minute boundary", () => {
+    const header = signHeader(anchor, NOW - 120, HOST, BODY);
 
     const result = verifyWebhookSignature(
       header,
       HOST,
       BODY,
-      SIGNING_KEY,
-      NOW,
-    );
-
-    expect(result.valid).toBe(false);
-    expect(result.error).toContain("Signature expired");
-    expect(result.error).toContain("300s old");
-  });
-
-  it("returns valid when timestamp is within threshold", () => {
-    const recentTimestamp = NOW - 60; // 1 minute ago
-    const sig = "dGVzdHNpZw==";
-    const header = `t=${recentTimestamp}, s=${sig}`;
-
-    const result = verifyWebhookSignature(
-      header,
-      HOST,
-      BODY,
-      SIGNING_KEY,
+      anchor.publicKey(),
       NOW,
     );
 
     expect(result.valid).toBe(true);
   });
 
-  it("returns valid when timestamp is slightly in the future", () => {
-    const futureTimestamp = NOW + 30; // 30 seconds in future
-    const sig = "dGVzdHNpZw==";
-    const header = `t=${futureTimestamp}, s=${sig}`;
+  it("rejects a stale timestamp (>2 minutes old)", () => {
+    const header = signHeader(anchor, NOW - 121, HOST, BODY);
 
     const result = verifyWebhookSignature(
       header,
       HOST,
       BODY,
-      SIGNING_KEY,
+      anchor.publicKey(),
       NOW,
     );
 
-    expect(result.valid).toBe(true);
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("expired");
   });
 
-  it("returns invalid when Ed25519 verification fails", () => {
-    __setShouldVerify(false);
-    const sig = "dGVzdHNpZw==";
-    const header = `t=${NOW}, s=${sig}`;
+  it("rejects a timestamp too far in the future", () => {
+    const header = signHeader(anchor, NOW + 121, HOST, BODY);
 
     const result = verifyWebhookSignature(
       header,
       HOST,
       BODY,
-      SIGNING_KEY,
+      anchor.publicKey(),
+      NOW,
+    );
+
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("expired");
+  });
+
+  it("rejects a signature made by a different keypair", () => {
+    const header = signHeader(otherAnchor, NOW, HOST, BODY);
+
+    const result = verifyWebhookSignature(
+      header,
+      HOST,
+      BODY,
+      anchor.publicKey(),
       NOW,
     );
 
@@ -174,59 +98,106 @@ describe("verifyWebhookSignature", () => {
     expect(result.error).toContain("Signature verification failed");
   });
 
-  it("returns valid with X-Stellar-Signature header format", () => {
-    // This function just parses the header; the caller decides which header to pass
-    const sig = "dGVzdHNpZw==";
-    const header = `t=${NOW}, s=${sig}`;
+  it("rejects a signature made for a different host", () => {
+    const header = signHeader(anchor, NOW, "evil.example.com", BODY);
 
     const result = verifyWebhookSignature(
       header,
       HOST,
       BODY,
-      SIGNING_KEY,
+      anchor.publicKey(),
       NOW,
     );
 
-    expect(result.valid).toBe(true);
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("Signature verification failed");
   });
 
-  it("handles signature values containing base64 padding", () => {
-    // base64 can contain = characters, which the parser must handle
-    const sigWithPadding = "dGVzdC==/sig=";
-    const header = `t=${NOW}, s=${sigWithPadding}`;
+  it("rejects a tampered body", () => {
+    const header = signHeader(anchor, NOW, HOST, BODY);
 
-    // Should not throw — parsing handles '=' in base64
     const result = verifyWebhookSignature(
       header,
       HOST,
-      BODY,
-      SIGNING_KEY,
+      '{"id":"tx-1","status":"refunded"}',
+      anchor.publicKey(),
       NOW,
     );
 
-    // Result depends on whether verification passes
-    expect(typeof result.valid).toBe("boolean");
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("Signature verification failed");
   });
 
-  it("returns error when Keypair.fromPublicKey throws (invalid key)", () => {
-    const { Keypair } = require("@stellar/stellar-sdk");
-    Keypair.fromPublicKey.mockImplementationOnce(() => {
-      throw new Error("Invalid key");
-    });
-
-    const sig = "dGVzdHNpZw==";
-    const header = `t=${NOW}, s=${sig}`;
+  it("rejects a signature verified against the wrong anchor key", () => {
+    const header = signHeader(anchor, NOW, HOST, BODY);
 
     const result = verifyWebhookSignature(
       header,
       HOST,
       BODY,
-      "INVALID_KEY",
+      otherAnchor.publicKey(),
+      NOW,
+    );
+
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("Signature verification failed");
+  });
+
+  it("returns invalid when the Signature header is missing", () => {
+    expect(
+      verifyWebhookSignature(null, HOST, BODY, anchor.publicKey(), NOW),
+    ).toEqual({ valid: false, error: "Missing Signature header" });
+    expect(
+      verifyWebhookSignature(undefined, HOST, BODY, anchor.publicKey(), NOW),
+    ).toEqual({ valid: false, error: "Missing Signature header" });
+  });
+
+  it("returns invalid for a malformed header", () => {
+    for (const header of [
+      "not-a-signature-header",
+      "t=1700000000",
+      "s=YWJj",
+      "t=not-a-number, s=YWJj",
+    ]) {
+      const result = verifyWebhookSignature(
+        header,
+        HOST,
+        BODY,
+        anchor.publicKey(),
+        NOW,
+      );
+      expect(result.valid).toBe(false);
+      expect(result.error).toMatch(/Malformed|expired|verification/i);
+    }
+  });
+
+  it("returns invalid for a garbage signature value", () => {
+    const result = verifyWebhookSignature(
+      `t=${NOW}, s=!!!not-base64!!!`,
+      HOST,
+      BODY,
+      anchor.publicKey(),
+      NOW,
+    );
+
+    // The SDK throws on a wrong-length signature, so it surfaces as a
+    // verification error — either way the webhook is rejected.
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("Signature verification error");
+  });
+
+  it("returns an error for an invalid anchor public key", () => {
+    const header = signHeader(anchor, NOW, HOST, BODY);
+
+    const result = verifyWebhookSignature(
+      header,
+      HOST,
+      BODY,
+      "not-a-stellar-key",
       NOW,
     );
 
     expect(result.valid).toBe(false);
     expect(result.error).toContain("Signature verification error");
-    expect(result.error).toContain("Invalid key");
   });
 });

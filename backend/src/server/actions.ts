@@ -2,18 +2,23 @@
 
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { validateGiftPricing } from "@/lib/pricing";
 import { ACCESS_TOKEN_COOKIE } from "@/lib/cookies";
 import { db } from "@/lib/db";
-import {
-  savingsHistory,
-  transactions,
-  users,
-  wallets,
-} from "@/lib/db/schema";
+import { savingsHistory, transactions, users, wallets } from "@/lib/db/schema";
 import { verifyAccessToken } from "@/lib/tokens";
-import { TelemetryService } from "@/lib/services/telemetry_service";
+
+const BLOCKCHAIN_TX_HASH_REGEX = /^[a-fA-F0-9]{64}$/;
+
+async function lockSavingsTransactionHash(
+  execute: (query: SQL) => Promise<unknown>,
+  transactionHash: string,
+) {
+  await execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${transactionHash}))`,
+  );
+}
 
 export interface PendingSavingsTransactionInput {
   type: "deposit" | "withdrawal";
@@ -25,7 +30,13 @@ export interface PendingSavingsTransactionInput {
   provider?: string;
 }
 
-/** Records an authenticated deposit or withdrawal before chain confirmation. */
+/**
+ * Records an authenticated deposit or withdrawal before chain confirmation.
+ *
+ * The entry is stored with `status = "pending"` so the UI can reflect it
+ * immediately and the background verifier can reconcile it once the hash is
+ * confirmed on-chain.
+ */
 export async function recordPendingSavingsTransaction(
   input: PendingSavingsTransactionInput,
 ) {
@@ -50,10 +61,16 @@ export async function recordPendingSavingsTransaction(
   if (!currency) {
     return { success: false, error: "Currency is required" };
   }
-  if (!blockchainTxHash || !/^[a-fA-F0-9]{64}$/.test(blockchainTxHash)) {
-    return { success: false, error: "Valid 64-character blockchain transaction hash is required" };
+  if (!blockchainTxHash || !BLOCKCHAIN_TX_HASH_REGEX.test(blockchainTxHash)) {
+    return {
+      success: false,
+      error: "Valid 64-character blockchain transaction hash is required",
+    };
   }
 
+  // Idempotency: a hash may only ever be recorded once. Replaying the same
+  // hash for the same user returns the existing row; a hash claimed by another
+  // user is rejected.
   const existing = await db.query.transactions.findFirst({
     where: eq(transactions.blockchainTxHash, blockchainTxHash),
   });
@@ -64,6 +81,8 @@ export async function recordPendingSavingsTransaction(
     return { success: true, transaction: existing };
   }
 
+  // Resolve the wallet that owns this pending transaction, ensuring any
+  // client-supplied wallet id actually belongs to the authenticated user.
   let walletId = input.walletId;
   if (walletId) {
     const wallet = await db.query.wallets.findFirst({
@@ -103,6 +122,8 @@ export async function recordPendingSavingsTransaction(
       .returning();
     transaction = inserted;
   } catch (err: unknown) {
+    // A concurrent request may have inserted the same unique hash between our
+    // lookup and insert. Resolve it idempotently instead of surfacing an error.
     const existingOnConflict = await db.query.transactions.findFirst({
       where: eq(transactions.blockchainTxHash, blockchainTxHash),
     });
@@ -131,20 +152,11 @@ export interface SuccessfulSavingsTransactionInput {
   sharesBalance?: number | null;
 }
 
-export interface FailedSavingsTransactionInput {
-  userId: string;
-  type: "deposit" | "withdrawal";
-  amount: number;
-  vaultContractId: string;
-  transactionHash?: string | null;
-  currency?: string;
-  errorMessage: string;
-}
-
 function validateSuccessfulSavingsInput(input: SuccessfulSavingsTransactionInput) {
   const amount = Number(input.amount);
   const transactionHash = input.transactionHash?.trim();
   const vaultContractId = input.vaultContractId?.trim();
+
   if (!input.userId) {
     return { error: "userId is required" as const };
   }
@@ -157,30 +169,24 @@ function validateSuccessfulSavingsInput(input: SuccessfulSavingsTransactionInput
   if (!vaultContractId) {
     return { error: "Vault contract id is required" as const };
   }
-  if (!transactionHash || !/^[a-fA-F0-9]{64}$/.test(transactionHash)) {
+  if (!transactionHash || !BLOCKCHAIN_TX_HASH_REGEX.test(transactionHash)) {
     return {
-      error:
-        "Valid 64-character blockchain transaction hash is required" as const,
+      error: "Valid 64-character blockchain transaction hash is required" as const,
     };
   }
+
   return { amount, transactionHash, vaultContractId };
 }
 
 /**
- * Records a successful (on-chain confirmed) savings deposit or withdrawal.
+ * Records an on-chain confirmed savings deposit or withdrawal atomically.
  *
- * All writes run inside a single `db.transaction()` block:
- * 1. Lock the user's ledger row (`SELECT ... FOR UPDATE`) so concurrent
- *    deposits/withdrawals for the same user are serialized.
- * 2. Conflict check — an existing `savings_history` entry with the same
- *    `transaction_hash` is returned idempotently; a hash owned by another
- *    user aborts the transaction.
- * 3. Insert the `savings_history` entry with status `completed`.
- * 4. Update the cached `users.savings_balance` / `users.savings_status`.
- *
- * Any failure throws inside the callback, rolling the transaction back so
- * the local database never diverges from the Stellar blockchain with a
- * partial write.
+ * The user's ledger row is locked with `FOR UPDATE` so concurrent deposits and
+ * withdrawals are serialized. A matching `savings_history.transaction_hash`
+ * makes the operation idempotent: a completed entry is returned unchanged, a
+ * pending or failed entry is promoted to completed, and a hash claimed by
+ * another user is rejected. Balance and status updates happen in the same
+ * transaction so a failure rolls back every write.
  */
 export async function recordSuccessfulSavingsTransaction(
   input: SuccessfulSavingsTransactionInput,
@@ -189,30 +195,37 @@ export async function recordSuccessfulSavingsTransaction(
   if ("error" in validated) {
     return { success: false, error: validated.error };
   }
+
   const { amount, transactionHash, vaultContractId } = validated;
   const currency = input.currency?.trim().toUpperCase() || "USDC";
 
   try {
     const result = await db.transaction(async (tx) => {
-      // 1. Lock the user's ledger row to serialize concurrent savings writes.
       const [lockedUser] = await tx
         .select()
         .from(users)
         .where(eq(users.id, input.userId))
         .for("update");
+
       if (!lockedUser) {
         throw new Error("User not found");
       }
 
-      // 2. Conflict detection — idempotent replay of the same on-chain hash.
+      await lockSavingsTransactionHash(
+        (query) => tx.execute(query),
+        transactionHash,
+      );
+
       const existing = await tx.query.savingsHistory.findFirst({
         where: eq(savingsHistory.transactionHash, transactionHash),
       });
+
       if (existing) {
         if (existing.userId !== input.userId) {
           throw new Error("Transaction hash already claimed by another user");
         }
-        if (existing.status === "pending") {
+
+        if (existing.status === "pending" || existing.status === "failed") {
           const [updatedHistory] = await tx
             .update(savingsHistory)
             .set({
@@ -236,19 +249,21 @@ export async function recordSuccessfulSavingsTransaction(
               updatedAt: new Date(),
             })
             .where(eq(users.id, input.userId))
-            .returning({
-              savingsBalance: users.savingsBalance,
-            });
+            .returning({ savingsBalance: users.savingsBalance });
+
+          if (!updatedUser) {
+            throw new Error("Failed to update savings balance");
+          }
 
           return {
-            transaction: updatedHistory || existing,
-            balance: updatedUser?.savingsBalance,
+            transaction: updatedHistory ?? existing,
+            balance: updatedUser.savingsBalance,
           };
         }
+
         return { transaction: existing, balance: lockedUser.savingsBalance };
       }
 
-      // 3. Withdrawals must not overdraw the cached ledger balance.
       if (
         input.type === "withdrawal" &&
         Number(lockedUser.savingsBalance || 0) < amount
@@ -256,7 +271,6 @@ export async function recordSuccessfulSavingsTransaction(
         throw new Error("Insufficient savings balance");
       }
 
-      // 4. Insert the history entry.
       const [inserted] = await tx
         .insert(savingsHistory)
         .values({
@@ -272,11 +286,11 @@ export async function recordSuccessfulSavingsTransaction(
           sharesBalance: input.sharesBalance ?? null,
         })
         .returning();
+
       if (!inserted) {
         throw new Error("Failed to insert savings history entry");
       }
 
-      // 5. Update the cached savings balance atomically.
       const [updatedUser] = await tx
         .update(users)
         .set({
@@ -288,9 +302,8 @@ export async function recordSuccessfulSavingsTransaction(
           updatedAt: new Date(),
         })
         .where(eq(users.id, input.userId))
-        .returning({
-          savingsBalance: users.savingsBalance,
-        });
+        .returning({ savingsBalance: users.savingsBalance });
+
       if (!updatedUser) {
         throw new Error("Failed to update savings balance");
       }
@@ -298,101 +311,110 @@ export async function recordSuccessfulSavingsTransaction(
       return { transaction: inserted, balance: updatedUser.savingsBalance };
     });
 
-    TelemetryService.logConfirmationSuccess({
-      userId: input.userId,
-      transactionType: input.type,
-      amount,
-      currency,
-      vaultContractId,
-      txHash: transactionHash,
-    });
-
     revalidatePath("/dashboard");
     return { success: true, ...result };
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    TelemetryService.logConfirmationFailure({
-      userId: input.userId,
-      transactionType: input.type,
-      amount,
-      currency,
-      vaultContractId,
-      txHash: transactionHash,
-      errorCode: "CONFIRMATION_RECORD_FAILED",
-      error: err,
-    });
-    return { success: false, error: message };
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : "Unknown error",
+    };
   }
 }
 
+export interface FailedSavingsTransactionInput {
+  userId: string;
+  type: "deposit" | "withdrawal";
+  amount: number;
+  errorMessage: string;
+  vaultContractId: string;
+  transactionHash: string;
+}
+
+function validateFailedSavingsInput(input: FailedSavingsTransactionInput) {
+  const amount = Number(input.amount);
+  const errorMessage = input.errorMessage?.trim();
+  const transactionHash = input.transactionHash?.trim();
+  const vaultContractId = input.vaultContractId?.trim();
+
+  if (!input.userId?.trim()) {
+    return { error: "userId is required" as const };
+  }
+  if (input.type !== "deposit" && input.type !== "withdrawal") {
+    return { error: "Invalid transaction type" as const };
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { error: "Amount must be greater than zero" as const };
+  }
+  if (!errorMessage) {
+    return { error: "Error message is required" as const };
+  }
+  if (!vaultContractId) {
+    return { error: "Vault contract id is required" as const };
+  }
+  if (!transactionHash || !BLOCKCHAIN_TX_HASH_REGEX.test(transactionHash)) {
+    return {
+      error: "Valid 64-character blockchain transaction hash is required" as const,
+    };
+  }
+
+  return { amount, errorMessage, transactionHash, vaultContractId };
+}
+
 /**
- * Records a failed savings deposit/withdrawal without touching the cached
- * balance. Still runs inside `db.transaction()` with the user row locked so
- * the failure marker and any concurrent success cannot interleave into a
- * partial state; any error rolls the whole block back.
+ * Records a failed on-chain savings transaction without changing the user's
+ * ledger balance. The user row lock serializes updates with successful
+ * transaction confirmations.
  */
 export async function recordFailedSavingsTransaction(
   input: FailedSavingsTransactionInput,
 ) {
-  const amount = Number(input.amount);
-  const vaultContractId = input.vaultContractId?.trim();
-  const transactionHash = input.transactionHash?.trim() || null;
-  if (!input.userId) {
-    return { success: false, error: "userId is required" };
+  const validated = validateFailedSavingsInput(input);
+  if ("error" in validated) {
+    return { success: false, error: validated.error };
   }
-  if (input.type !== "deposit" && input.type !== "withdrawal") {
-    return { success: false, error: "Invalid transaction type" };
-  }
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return { success: false, error: "Amount must be greater than zero" };
-  }
-  if (!vaultContractId) {
-    return { success: false, error: "Vault contract id is required" };
-  }
-  if (!input.errorMessage?.trim()) {
-    return { success: false, error: "Error message is required" };
-  }
-  if (transactionHash && !/^[a-fA-F0-9]{64}$/.test(transactionHash)) {
-    return {
-      success: false,
-      error: "Transaction hash must be a 64-character hex string",
-    };
-  }
-  const currency = input.currency?.trim().toUpperCase() || "USDC";
+
+  const { amount, errorMessage, transactionHash, vaultContractId } = validated;
 
   try {
-    const result = await db.transaction(async (tx) => {
+    const transaction = await db.transaction(async (tx) => {
       const [lockedUser] = await tx
         .select()
         .from(users)
         .where(eq(users.id, input.userId))
         .for("update");
+
       if (!lockedUser) {
         throw new Error("User not found");
       }
 
-      if (transactionHash) {
-        const existing = await tx.query.savingsHistory.findFirst({
-          where: eq(savingsHistory.transactionHash, transactionHash),
-        });
-        if (existing) {
-          if (existing.userId !== input.userId) {
-            throw new Error("Transaction hash already claimed by another user");
-          }
-          if (existing.status === "pending") {
-            const [updatedHistory] = await tx
-              .update(savingsHistory)
-              .set({
-                status: "failed",
-                errorMessage: input.errorMessage.trim(),
-                updatedAt: new Date(),
-              })
-              .where(eq(savingsHistory.id, existing.id))
-              .returning();
-            return { transaction: updatedHistory || existing };
-          }
-          return { transaction: existing };
+      await lockSavingsTransactionHash(
+        (query) => tx.execute(query),
+        transactionHash,
+      );
+
+      const existing = await tx.query.savingsHistory.findFirst({
+        where: eq(savingsHistory.transactionHash, transactionHash),
+      });
+
+      if (existing) {
+        if (existing.userId !== input.userId) {
+          throw new Error("Transaction hash already claimed by another user");
         }
+        if (existing.status === "completed") {
+          throw new Error("Cannot mark a completed savings transaction as failed");
+        }
+
+        const [updatedHistory] = await tx
+          .update(savingsHistory)
+          .set({ status: "failed", errorMessage, updatedAt: new Date() })
+          .where(eq(savingsHistory.id, existing.id))
+          .returning();
+
+        if (!updatedHistory) {
+          throw new Error("Failed to update savings history entry");
+        }
+
+        return updatedHistory;
       }
 
       const [inserted] = await tx
@@ -403,43 +425,26 @@ export async function recordFailedSavingsTransaction(
           type: input.type,
           status: "failed",
           amount,
-          currency,
+          currency: "USDC",
           transactionHash,
-          errorMessage: input.errorMessage.trim(),
+          errorMessage,
         })
         .returning();
+
       if (!inserted) {
         throw new Error("Failed to insert savings history entry");
       }
-      return { transaction: inserted };
-    });
 
-    TelemetryService.logConfirmationFailure({
-      userId: input.userId,
-      transactionType: input.type,
-      amount,
-      currency,
-      vaultContractId,
-      txHash: transactionHash ?? undefined,
-      errorCode: "ON_CHAIN_FAILURE",
-      error: input.errorMessage.trim(),
+      return inserted;
     });
 
     revalidatePath("/dashboard");
-    return { success: true, ...result };
+    return { success: true, transaction };
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    TelemetryService.logConfirmationFailure({
-      userId: input.userId,
-      transactionType: input.type,
-      amount,
-      currency,
-      vaultContractId,
-      txHash: transactionHash ?? undefined,
-      errorCode: "CONFIRMATION_RECORD_FAILED",
-      error: err,
-    });
-    return { success: false, error: message };
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : "Unknown error",
+    };
   }
 }
 

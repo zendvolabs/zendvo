@@ -1,344 +1,261 @@
 import { NextRequest, NextResponse } from "next/server";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
 import { db } from "@/lib/db";
 import { bankAccounts } from "@/lib/db/schema";
-import { eq, and } from "drizzle-orm";
 import { getAuthPayload } from "@/lib/auth-session";
 import { createProblemDetails } from "@/lib/api-utils";
+import {
+  BankEncryptionConfigError,
+  encryptAccountNumber,
+  fingerprintAccountNumber,
+  normalizeAccountNumber,
+} from "@/lib/bank-encryption";
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const optionalCode = (schema: z.ZodString) =>
+  z
+    .union([schema, z.literal("")])
+    .optional()
+    .transform((value) => (value ? value : undefined));
 
-function normalizeBankAccount(account: Record<string, unknown>) {
-  return {
-    id: account.id,
-    userId: account.userId,
-    bankName: account.bankName,
-    accountName: account.accountName,
-    accountNumberLast4: account.accountNumberLast4,
-    country: account.country,
-    currency: account.currency,
-    routingNumber: account.routingNumber ?? null,
-    sortCode: account.sortCode ?? null,
-    bankCode: account.bankCode ?? null,
-    swiftBic: account.swiftBic ?? null,
-    isDefault: account.isDefault,
-    createdAt: account.createdAt,
-    updatedAt: account.updatedAt,
-  };
-}
-
-function validateBankAccountPayload(body: Record<string, unknown>) {
-  const errors: string[] = [];
-
-  if (typeof body.bankName !== "string" || !body.bankName.trim()) {
-    errors.push("bankName is required");
-  }
-
-  if (typeof body.accountName !== "string" || !body.accountName.trim()) {
-    errors.push("accountName is required");
-  }
-
-  if (typeof body.accountNumber === "string") {
-    const normalizedAccountNumber = body.accountNumber.replace(/\s+/g, "");
-    if (!/^\d{6,20}$/.test(normalizedAccountNumber)) {
-      errors.push("accountNumber must be between 6 and 20 digits");
-    }
-  } else {
-    errors.push("accountNumber is required");
-  }
-
-  if (typeof body.country !== "string" || !body.country.trim()) {
-    errors.push("country is required");
-  }
-
-  if (typeof body.currency !== "string" || !body.currency.trim()) {
-    errors.push("currency is required");
-  }
-
-  return errors;
-}
-
-function createBankAccountPayload(body: Record<string, unknown>, userId: string) {
-  const accountNumber = String(body.accountNumber).trim().replace(/\s+/g, "");
-  const last4 = accountNumber.slice(-4);
-
-  return {
-    userId,
-    bankName: String(body.bankName).trim(),
-    accountName: String(body.accountName).trim(),
-    accountNumberCiphertext: accountNumber,
-    accountNumberIv: "iv",
-    accountNumberAuthTag: "tag",
-    accountNumberKeyVersion: 1,
-    accountNumberLast4: last4,
-    accountNumberFingerprint: `${userId}:${accountNumber}`,
-    country: String(body.country).trim(),
-    currency: String(body.currency).trim().toUpperCase(),
-    routingNumber: body.routingNumber ? String(body.routingNumber).trim() : null,
-    sortCode: body.sortCode ? String(body.sortCode).trim() : null,
-    bankCode: body.bankCode ? String(body.bankCode).trim() : null,
-    swiftBic: body.swiftBic ? String(body.swiftBic).trim() : null,
-    isDefault: Boolean(body.isDefault),
-  };
-}
-
-export async function GET(request: NextRequest) {
-  try {
-    const authPayload = await getAuthPayload(request);
-    if (!authPayload) {
-      return createProblemDetails(
-        "about:blank",
-        "Unauthorized",
-        401,
-        "Authentication required"
-      );
-    }
-
-    const { userId } = authPayload;
-    const accounts = await db.query.bankAccounts.findMany({
-      where: eq(bankAccounts.userId, userId),
-    });
-
-    return NextResponse.json(
-      {
-        success: true,
-        accounts: accounts.map((account) => normalizeBankAccount(account)),
+const linkBankAccountSchema = z.object({
+  bankName: z.string().trim().min(1).max(100),
+  accountName: z.string().trim().min(1).max(100),
+  // Digits for most countries, alphanumeric for IBANs. Spaces/hyphens allowed
+  // for readability and removed before storage.
+  accountNumber: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9 -]*$/, "Invalid account number")
+    .refine(
+      (value) => {
+        const length = normalizeAccountNumber(value).length;
+        return length >= 4 && length <= 34;
       },
-      { status: 200 }
-    );
-  } catch (error) {
-    console.error("[LIST_BANK_ACCOUNTS_ERROR]", error);
-    return createProblemDetails(
-      "about:blank",
-      "Internal Server Error",
-      500,
-      "Failed to retrieve bank accounts"
-    );
-  }
+      { message: "Account number must be between 4 and 34 characters" },
+    ),
+  country: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z]{2}$/, "Country must be an ISO 3166-1 alpha-2 code")
+    .transform((value) => value.toUpperCase()),
+  currency: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z]{3}$/, "Currency must be an ISO 4217 code")
+    .transform((value) => value.toUpperCase()),
+  swiftBic: optionalCode(
+    z
+      .string()
+      .trim()
+      .regex(
+        /^[A-Za-z]{4}[A-Za-z]{2}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?$/,
+        "Invalid SWIFT/BIC code",
+      ),
+  ).transform((value) => value?.toUpperCase()),
+  sortCode: optionalCode(
+    z
+      .string()
+      .trim()
+      .regex(/^\d{2}-?\d{2}-?\d{2}$/, "Sort code must be 6 digits"),
+  ).transform((value) => value?.replace(/-/g, "")),
+  bankCode: optionalCode(
+    z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9]{2,20}$/, "Invalid bank code"),
+  ),
+});
+
+function isUniqueViolation(error: unknown): boolean {
+  const e = error as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === "23505" || e?.cause?.code === "23505";
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const authPayload = await getAuthPayload(request);
-    if (!authPayload) {
-      return createProblemDetails(
-        "about:blank",
-        "Unauthorized",
-        401,
-        "Authentication required"
-      );
+    const payload = await getAuthPayload(request);
+    if (!payload) {
+      return createProblemDetails("about:blank", "Unauthorized", 401, "Unauthorized");
     }
+    const { userId } = payload;
 
-    let body: Record<string, unknown>;
+    let body: unknown;
     try {
       body = await request.json();
     } catch {
-      body = {};
+      return createProblemDetails("about:blank", "Bad Request", 400, "Invalid JSON body");
     }
 
-    const validationErrors = validateBankAccountPayload(body);
-    if (validationErrors.length > 0) {
+    const parsed = linkBankAccountSchema.safeParse(body);
+    if (!parsed.success) {
+      // Report field paths and messages only; never echo submitted values.
       return createProblemDetails(
         "about:blank",
         "Bad Request",
         400,
-        validationErrors.join("; ")
+        "Invalid input data",
+        undefined,
+        {
+          errors: parsed.error.issues.map((issue) => ({
+            field: issue.path.join("."),
+            message: issue.message,
+          })),
+        },
       );
     }
 
-    const { userId } = authPayload;
-    const payload = createBankAccountPayload(body, userId);
+    const {
+      bankName,
+      accountName,
+      accountNumber,
+      country,
+      currency,
+      swiftBic,
+      sortCode,
+      bankCode,
+    } = parsed.data;
 
-    const [createdAccount] = await db
-      .insert(bankAccounts)
-      .values(payload)
-      .returning();
+    const normalized = normalizeAccountNumber(accountNumber);
+    const fingerprint = fingerprintAccountNumber(normalized);
 
-    return NextResponse.json(
-      {
-        success: true,
-        account: normalizeBankAccount(createdAccount),
-      },
-      { status: 201 }
-    );
-  } catch (error) {
-    console.error("[CREATE_BANK_ACCOUNT_ERROR]", error);
-    return createProblemDetails(
-      "about:blank",
-      "Internal Server Error",
-      500,
-      "Failed to create bank account"
-    );
-  }
-}
-
-export async function PUT(
-  request: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
-  try {
-    const authPayload = await getAuthPayload(request);
-    if (!authPayload) {
-      return createProblemDetails(
+    const duplicateResponse = () =>
+      createProblemDetails(
         "about:blank",
-        "Unauthorized",
-        401,
-        "Authentication required"
+        "Conflict",
+        409,
+        "This bank account is already linked to your account",
       );
-    }
 
-    const { userId } = authPayload;
-    const { id } = await context.params;
-
-    if (!UUID_REGEX.test(id)) {
-      return createProblemDetails(
-        "about:blank",
-        "Bad Request",
-        400,
-        "Invalid bank account id"
-      );
-    }
-
-    let body: Record<string, unknown>;
-    try {
-      body = await request.json();
-    } catch {
-      body = {};
-    }
-
-    const validationErrors = validateBankAccountPayload(body);
-    if (validationErrors.length > 0) {
-      return createProblemDetails(
-        "about:blank",
-        "Bad Request",
-        400,
-        validationErrors.join("; ")
-      );
-    }
-
-    const existingAccount = await db.query.bankAccounts.findFirst({
-      where: and(eq(bankAccounts.id, id), eq(bankAccounts.userId, userId)),
+    const existing = await db.query.bankAccounts.findFirst({
+      where: and(
+        eq(bankAccounts.userId, userId),
+        eq(bankAccounts.accountNumberFingerprint, fingerprint),
+      ),
+      columns: { id: true },
     });
-
-    if (!existingAccount) {
-      const account = await db.query.bankAccounts.findFirst({
-        where: eq(bankAccounts.id, id),
-      });
-
-      if (!account) {
-        return createProblemDetails(
-          "about:blank",
-          "Not Found",
-          404,
-          "Bank account not found"
-        );
-      }
-
-      return createProblemDetails(
-        "about:blank",
-        "Forbidden",
-        403,
-        "You are not authorized to update this bank account"
-      );
+    if (existing) {
+      return duplicateResponse();
     }
 
-    const payload = createBankAccountPayload(body, userId);
-    const [updatedAccount] = await db
-      .update(bankAccounts)
-      .set(payload)
-      .where(eq(bankAccounts.id, id))
-      .returning();
+    const encrypted = encryptAccountNumber(normalized);
 
+    let created;
+    try {
+      [created] = await db
+        .insert(bankAccounts)
+        .values({
+          userId,
+          bankName,
+          accountName,
+          accountNumberCiphertext: encrypted.ciphertext,
+          accountNumberIv: encrypted.iv,
+          accountNumberAuthTag: encrypted.authTag,
+          accountNumberKeyVersion: encrypted.keyVersion,
+          accountNumberLast4: normalized.slice(-4),
+          accountNumberFingerprint: fingerprint,
+          country,
+          currency,
+          swiftBic: swiftBic ?? null,
+          sortCode: sortCode ?? null,
+          bankCode: bankCode ?? null,
+        })
+        .returning();
+    } catch (error) {
+      // Concurrent duplicate request lost the race against the unique constraint.
+      if (isUniqueViolation(error)) {
+        return duplicateResponse();
+      }
+      throw error;
+    }
+
+    // Explicit allow-list: encrypted material and the fingerprint never leave the server.
     return NextResponse.json(
       {
         success: true,
-        account: normalizeBankAccount(updatedAccount),
+        message: "Bank account linked successfully",
+        data: {
+          id: created.id,
+          bankName: created.bankName,
+          accountName: created.accountName,
+          accountNumberLast4: created.accountNumberLast4,
+          country: created.country,
+          currency: created.currency,
+          swiftBic: created.swiftBic,
+          sortCode: created.sortCode,
+          bankCode: created.bankCode,
+          isDefault: created.isDefault,
+          createdAt: created.createdAt,
+          updatedAt: created.updatedAt,
+        },
       },
-      { status: 200 }
+      { status: 201 },
     );
   } catch (error) {
-    console.error("[UPDATE_BANK_ACCOUNT_ERROR]", error);
+    if (error instanceof BankEncryptionConfigError) {
+      console.error("[LINK_BANK_ACCOUNT_CONFIG_ERROR]", error.message);
+    } else {
+      console.error("[LINK_BANK_ACCOUNT_ERROR]", (error as Error)?.name);
+    }
     return createProblemDetails(
       "about:blank",
       "Internal Server Error",
       500,
-      "Failed to update bank account"
+      "Failed to link bank account",
     );
   }
 }
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function DELETE(
   request: NextRequest,
-  context: { params: Promise<{ id: string }> }
+  context: { params: Promise<{ id?: string }> },
 ) {
   try {
-    const origin = request.headers.get("origin");
-    const host = request.headers.get("host");
-    if (origin && host && !origin.includes(host)) {
-      return createProblemDetails(
-        "about:blank",
-        "Forbidden",
-        403,
-        "CSRF protection: Invalid origin"
-      );
-    }
-
     const authPayload = await getAuthPayload(request);
     if (!authPayload) {
       return createProblemDetails(
         "about:blank",
         "Unauthorized",
         401,
-        "Authentication required"
+        "Authentication required",
       );
     }
 
-    const { userId } = authPayload;
     const { id } = await context.params;
-
-    if (!UUID_REGEX.test(id)) {
+    if (!id || !UUID_REGEX.test(id)) {
       return createProblemDetails(
         "about:blank",
         "Bad Request",
         400,
-        "Invalid bank account id"
+        "Invalid bank account ID",
       );
     }
 
-    const account = await db.query.bankAccounts.findFirst({
-      where: and(eq(bankAccounts.id, id), eq(bankAccounts.userId, userId)),
-    });
+    const [deleted] = await db
+      .delete(bankAccounts)
+      .where(
+        and(
+          eq(bankAccounts.id, id),
+          eq(bankAccounts.userId, authPayload.userId),
+        ),
+      )
+      .returning({ id: bankAccounts.id });
 
-    if (!account) {
-      const existingAccount = await db.query.bankAccounts.findFirst({
-        where: eq(bankAccounts.id, id),
-      });
-
-      if (!existingAccount) {
-        return createProblemDetails(
-          "about:blank",
-          "Not Found",
-          404,
-          "Bank account not found"
-        );
-      }
-
+    if (!deleted) {
       return createProblemDetails(
         "about:blank",
-        "Forbidden",
-        403,
-        "You are not authorized to unlink this bank account"
+        "Not Found",
+        404,
+        "Bank account not found",
       );
     }
 
-    await db.delete(bankAccounts).where(eq(bankAccounts.id, id));
-
     return NextResponse.json(
-      {
-        success: true,
-        message: "Bank account unlinked successfully",
-      },
-      { status: 200 }
+      { success: true, message: "Bank account unlinked successfully" },
+      { status: 200 },
     );
   } catch (error) {
     console.error("[UNLINK_BANK_ACCOUNT_ERROR]", error);
@@ -346,7 +263,7 @@ export async function DELETE(
       "about:blank",
       "Internal Server Error",
       500,
-      "Failed to unlink bank account"
+      "Failed to unlink bank account",
     );
   }
 }

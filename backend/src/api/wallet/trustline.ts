@@ -1,109 +1,184 @@
 import { NextRequest, NextResponse } from "next/server";
-import { TrustlineService } from "../../lib/stellar/trustline_service";
-import { getAuthPayload } from "@/lib/auth-session";
-import { createProblemDetails } from "@/lib/api-utils";
+import { eq } from "drizzle-orm";
+import { StrKey } from "@stellar/stellar-sdk";
+
 import { db } from "@/lib/db";
 import { users } from "@/lib/db/schema";
-import { eq } from "drizzle-orm";
+import { getAuthPayload } from "@/lib/auth-session";
+import { createProblemDetails } from "@/lib/api-utils";
+import { consumeRateLimit } from "@/lib/rate-limiter";
 import {
-  TelemetryService,
+  TrustlineError,
+  TrustlineService,
+} from "@/lib/stellar/trustline_service";
+import TelemetryService, {
   extractTraceId,
 } from "@/lib/services/telemetry_service";
 
+const TRUSTLINE_RATE_LIMIT = 10;
+const TRUSTLINE_RATE_WINDOW_MS = 60_000;
+
+function problemTitleForStatus(status: number): string {
+  switch (status) {
+    case 400:
+      return "Bad Request";
+    case 401:
+      return "Unauthorized";
+    case 404:
+      return "Not Found";
+    case 429:
+      return "Too Many Requests";
+    case 502:
+      return "Bad Gateway";
+    case 503:
+      return "Service Unavailable";
+    default:
+      return "Internal Server Error";
+  }
+}
+
+/**
+ * POST /api/wallet/trustline/usdc
+ *
+ * Builds a fee-sponsored `ChangeTrust` envelope for the platform USDC asset.
+ * The sponsor account covers both the transaction fee and the trustline base
+ * reserve, so the user does not need to hold XLM for the reserve entry.
+ *
+ * The endpoint returns an unsigned XDR envelope. The client must sign it with
+ * the user's Stellar keypair and then submit it via POST /api/transactions/submit.
+ *
+ * Authentication: Bearer JWT (Authorization header)
+ * Signature:      Ed25519 request signature (X-Signature + X-Timestamp headers,
+ *                 validated by the `validateRequestSignature` middleware before
+ *                 this handler is reached)
+ */
 export async function POST(request: NextRequest) {
   const traceId = extractTraceId(request);
-  const elapsedTimer = TelemetryService.startTimer();
-  let currentUserId: string | undefined;
-  let userStellarAddress: string | undefined;
 
   try {
+    // --- Authentication ---
     const payload = await getAuthPayload(request);
     if (!payload) {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        transactionType: "trustline",
-        currency: "USDC",
-        durationMs: elapsedTimer(),
-        errorCode: 401,
-        error: "Authentication required",
-      });
       return createProblemDetails(
         "about:blank",
         "Unauthorized",
         401,
-        "Authentication required",
+        "Authentication is required to create a USDC trustline.",
       );
     }
 
-    const { userId } = payload;
-    currentUserId = userId;
+    // --- Rate limiting (per authenticated user) ---
+    const rateLimitStatus = consumeRateLimit(
+      `wallet-usdc-trustline:${payload.userId}`,
+      TRUSTLINE_RATE_LIMIT,
+      TRUSTLINE_RATE_WINDOW_MS,
+    );
+    if (rateLimitStatus.limited) {
+      return createProblemDetails(
+        "about:blank",
+        "Too Many Requests",
+        429,
+        "Too many trustline requests. Please wait before trying again.",
+      );
+    }
 
-    TelemetryService.logXdrGenerationStart({
-      traceId,
-      userId: currentUserId,
-      transactionType: "trustline",
-      currency: "USDC",
+    // --- Resolve the user's registered Stellar address ---
+    const user = await db.query.users.findFirst({
+      where: eq(users.id, payload.userId),
+      columns: {
+        id: true,
+        stellarAddress: true,
+      },
     });
 
-    const [user] = await db
-      .select({ stellarAddress: users.stellarAddress })
-      .from(users)
-      .where(eq(users.id, userId));
+    if (!user) {
+      return createProblemDetails(
+        "about:blank",
+        "Not Found",
+        404,
+        "User not found.",
+      );
+    }
 
-    if (!user?.stellarAddress) {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        userId: currentUserId,
-        transactionType: "trustline",
-        currency: "USDC",
-        durationMs: elapsedTimer(),
-        errorCode: 400,
-        error: "No Stellar address registered for this account",
-      });
+    if (!user.stellarAddress || !StrKey.isValidEd25519PublicKey(user.stellarAddress)) {
       return createProblemDetails(
         "about:blank",
         "Bad Request",
         400,
-        "No Stellar address registered for this account",
+        "No registered Stellar address was found for this account. Register a wallet first.",
       );
     }
 
-    userStellarAddress = user.stellarAddress;
+    // --- Build the sponsored USDC trustline envelope ---
+    TelemetryService.logXdrGenerationStart({
+      traceId,
+      userId: payload.userId,
+      transactionType: "trustline",
+      stellarAddress: user.stellarAddress,
+      metadata: { trustlineType: "usdc_wallet" },
+    });
 
-    const xdr = await TrustlineService.buildSponsoredUsdcTrustlineXdr(
-      user.stellarAddress,
-    );
+    const result = await new TrustlineService().buildSponsoredUsdcTrustline({
+      stellarAddress: user.stellarAddress,
+    });
 
     TelemetryService.logXdrGenerationSuccess({
       traceId,
-      userId: currentUserId,
+      userId: payload.userId,
       transactionType: "trustline",
-      currency: "USDC",
       stellarAddress: user.stellarAddress,
-      durationMs: elapsedTimer(),
+      currency: result.asset.code,
+      metadata: {
+        trustlineType: "usdc_wallet",
+        sponsor: result.sponsor,
+      },
     });
 
-    return NextResponse.json({ success: true, xdr }, { status: 200 });
-  } catch (error: any) {
-    console.error("[WALLET_TRUSTLINE_ERROR]", error);
+    return NextResponse.json(
+      {
+        success: true,
+        data: {
+          envelopeXdr: result.envelopeXdr,
+          networkPassphrase: result.networkPassphrase,
+          asset: result.asset,
+          sponsor: result.sponsor,
+          account: result.account,
+        },
+      },
+      { status: 200 },
+    );
+  } catch (error) {
+    if (error instanceof TrustlineError) {
+      TelemetryService.logXdrGenerationFailure({
+        traceId,
+        transactionType: "trustline",
+        error,
+        errorCode: error.code,
+        errorMessage: error.message,
+        metadata: { trustlineType: "usdc_wallet" },
+      });
+
+      return createProblemDetails(
+        "about:blank",
+        problemTitleForStatus(error.status),
+        error.status,
+        error.message,
+      );
+    }
 
     TelemetryService.logXdrGenerationFailure({
       traceId,
-      userId: currentUserId,
       transactionType: "trustline",
-      currency: "USDC",
-      stellarAddress: userStellarAddress,
-      durationMs: elapsedTimer(),
-      errorCode: 500,
       error,
+      metadata: { trustlineType: "usdc_wallet" },
     });
 
+    console.error("[WALLET_USDC_TRUSTLINE_ERROR]", error);
     return createProblemDetails(
       "about:blank",
       "Internal Server Error",
       500,
-      error?.message || "Failed to build sponsored trustline transaction",
+      "Failed to create the USDC trustline.",
     );
   }
 }
-

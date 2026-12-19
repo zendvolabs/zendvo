@@ -1,303 +1,209 @@
 import { NextRequest, NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { StrKey } from "@stellar/stellar-sdk";
+import { z } from "zod";
+
+import { db } from "@/lib/db";
+import { users } from "@/lib/db/schema";
 import { getAuthPayload } from "@/lib/auth-session";
 import { createProblemDetails } from "@/lib/api-utils";
+import { consumeRateLimit } from "@/lib/rate-limiter";
 import {
+  TrustlineError,
   TrustlineService,
-  type TrustlineAsset,
 } from "@/lib/stellar/trustline_service";
-import {
-  TelemetryService,
+import TelemetryService, {
   extractTraceId,
 } from "@/lib/services/telemetry_service";
 
-/**
- * Per-vault trustline asset overrides.
- *
- * Format: `{ "<vault contract id>": { "code": "USDC", "issuer": "G..." } }`
- *
- * Vaults that are not listed fall back to the default savings asset below.
- */
-const SAVINGS_VAULT_TRUSTLINE_ASSETS = "SAVINGS_VAULT_TRUSTLINE_ASSETS";
+// Trustline envelopes are cheap to build and users usually need one per vault.
+const TRUSTLINE_RATE_LIMIT = 20;
+const TRUSTLINE_RATE_WINDOW_MS = 60_000;
 
-/** Default asset code used when no per-vault override is configured. */
-const DEFAULT_TRUSTLINE_ASSET_CODE = "USDC";
+const trustlineRequestSchema = z.object({
+  vaultContractId: z.string().trim().min(1, "vaultContractId is required."),
+});
 
-/**
- * Resolves the classic asset a savings trustline has to be opened against.
- *
- * The savings vaults hold the platform USDC token, so the underlying classic
- * asset is used by default. Vaults that expose their own share token can be
- * mapped through `SAVINGS_VAULT_TRUSTLINE_ASSETS`.
- */
-export function resolveSavingsTrustlineAsset(
-  vaultContractId?: string,
-): TrustlineAsset {
-  const overrides = parseVaultAssetOverrides(
-    process.env[SAVINGS_VAULT_TRUSTLINE_ASSETS],
-  );
-
-  const override = vaultContractId ? overrides[vaultContractId] : undefined;
-  if (override) {
-    return override;
+function problemTitleForStatus(status: number): string {
+  switch (status) {
+    case 400:
+      return "Bad Request";
+    case 401:
+      return "Unauthorized";
+    case 404:
+      return "Not Found";
+    case 429:
+      return "Too Many Requests";
+    case 502:
+      return "Bad Gateway";
+    case 503:
+      return "Service Unavailable";
+    default:
+      return "Internal Server Error";
   }
-
-  const code = (process.env.SAVINGS_TRUSTLINE_ASSET_CODE || DEFAULT_TRUSTLINE_ASSET_CODE).trim();
-  const issuer = (
-    process.env.SAVINGS_TRUSTLINE_ASSET_ISSUER || process.env.STELLAR_USDC_ISSUER || ""
-  ).trim();
-
-  if (!issuer) {
-    throw new Error(
-      "The savings trustline asset is not configured: set STELLAR_USDC_ISSUER",
-    );
-  }
-
-  return { code, issuer };
-}
-
-function parseVaultAssetOverrides(
-  raw: string | undefined,
-): Record<string, TrustlineAsset> {
-  if (!raw || !raw.trim()) {
-    return {};
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error(`${SAVINGS_VAULT_TRUSTLINE_ASSETS} is not valid JSON`);
-  }
-
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(
-      `${SAVINGS_VAULT_TRUSTLINE_ASSETS} must be an object keyed by vault contract id`,
-    );
-  }
-
-  const overrides: Record<string, TrustlineAsset> = {};
-  for (const [contractId, value] of Object.entries(
-    parsed as Record<string, unknown>,
-  )) {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      continue;
-    }
-    const { code, issuer } = value as { code?: unknown; issuer?: unknown };
-    if (typeof code !== "string" || typeof issuer !== "string") {
-      continue;
-    }
-    overrides[contractId] = { code: code.trim(), issuer: issuer.trim() };
-  }
-
-  return overrides;
 }
 
 export async function POST(request: NextRequest) {
   const traceId = extractTraceId(request);
-  const elapsedTimer = TelemetryService.startTimer();
-  let currentUserId: string | undefined;
-  let requestedAccountId: string | undefined;
 
   try {
+    // --- Authentication ---
     const payload = await getAuthPayload(request);
     if (!payload) {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        transactionType: "trustline",
-        currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-        durationMs: elapsedTimer(),
-        errorCode: 401,
-        error: "Authentication required",
-      });
       return createProblemDetails(
         "about:blank",
         "Unauthorized",
         401,
-        "Authentication required",
+        "Authentication is required to create a savings trustline.",
       );
     }
 
-    currentUserId = payload.userId;
+    // --- Rate limiting (keyed per authenticated user) ---
+    const rateLimitStatus = consumeRateLimit(
+      `savings-trustline:${payload.userId}`,
+      TRUSTLINE_RATE_LIMIT,
+      TRUSTLINE_RATE_WINDOW_MS,
+    );
+    if (rateLimitStatus.limited) {
+      return createProblemDetails(
+        "about:blank",
+        "Too Many Requests",
+        429,
+        "Too many trustline requests. Please wait before trying again.",
+      );
+    }
 
+    // --- Input extraction & validation ---
     let body: unknown;
     try {
       body = await request.json();
     } catch {
-      body = {};
-    }
-
-    const { accountId, vaultContractId } =
-      body !== null && typeof body === "object" && !Array.isArray(body)
-        ? (body as { accountId?: unknown; vaultContractId?: unknown })
-        : {};
-
-    const account = typeof accountId === "string" ? accountId.trim() : "";
-    const vault =
-      typeof vaultContractId === "string" ? vaultContractId.trim() : "";
-    requestedAccountId = account;
-
-    if (accountId !== undefined && typeof accountId !== "string") {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        userId: currentUserId,
-        transactionType: "trustline",
-        currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-        durationMs: elapsedTimer(),
-        errorCode: 400,
-        error: "accountId must be a string",
-      });
       return createProblemDetails(
         "about:blank",
         "Bad Request",
         400,
-        "accountId must be a string",
+        "Request body must be valid JSON.",
       );
     }
 
-    if (vaultContractId !== undefined && typeof vaultContractId !== "string") {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        userId: currentUserId,
-        transactionType: "trustline",
-        currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-        stellarAddress: account,
-        durationMs: elapsedTimer(),
-        errorCode: 400,
-        error: "vaultContractId must be a string",
-      });
+    const parsed = trustlineRequestSchema.safeParse(body);
+    if (!parsed.success) {
       return createProblemDetails(
         "about:blank",
         "Bad Request",
         400,
-        "vaultContractId must be a string",
+        "Provide a non-empty 'vaultContractId'.",
       );
     }
 
-    if (!account) {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        userId: currentUserId,
-        transactionType: "trustline",
-        currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-        durationMs: elapsedTimer(),
-        errorCode: 400,
-        error: "accountId is required",
-      });
+    const { vaultContractId } = parsed.data;
+    if (!StrKey.isValidContract(vaultContractId)) {
       return createProblemDetails(
         "about:blank",
         "Bad Request",
         400,
-        "accountId is required and must be a Stellar account address",
+        "Invalid 'vaultContractId'. Expected a Stellar contract id (C...).",
       );
     }
 
-    if (!StrKey.isValidEd25519PublicKey(account)) {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        userId: currentUserId,
-        transactionType: "trustline",
-        currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-        stellarAddress: account,
-        durationMs: elapsedTimer(),
-        errorCode: 400,
-        error: "Invalid Stellar public key",
-      });
-      return createProblemDetails(
-        "about:blank",
-        "Bad Request",
-        400,
-        "accountId must be a valid Stellar public key (G...)",
-      );
-    }
-
-    if (vault && !StrKey.isValidContract(vault)) {
-      TelemetryService.logXdrGenerationFailure({
-        traceId,
-        userId: currentUserId,
-        transactionType: "trustline",
-        currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-        stellarAddress: account,
-        durationMs: elapsedTimer(),
-        errorCode: 400,
-        error: "Invalid vault contract id",
-      });
-      return createProblemDetails(
-        "about:blank",
-        "Bad Request",
-        400,
-        "vaultContractId must be a valid Stellar contract address (C...)",
-      );
-    }
-
-    const asset = resolveSavingsTrustlineAsset(vault || undefined);
-
-    TelemetryService.logXdrGenerationStart({
-      traceId,
-      userId: currentUserId,
-      transactionType: "trustline",
-      currency: asset.code,
-      stellarAddress: account,
+    // --- Resolve the user's registered Stellar address ---
+    const user = await db.query.users.findFirst({
+      where: eq(users.id, payload.userId),
+      columns: {
+        id: true,
+        stellarAddress: true,
+      },
     });
 
-    const xdr = await TrustlineService.buildSponsoredTrustlineXdr(
-      account,
-      asset,
-      { refreshSponsorAccount: true },
-    );
+    if (!user) {
+      return createProblemDetails(
+        "about:blank",
+        "Not Found",
+        404,
+        "User not found.",
+      );
+    }
+
+    if (!user.stellarAddress || !StrKey.isValidEd25519PublicKey(user.stellarAddress)) {
+      return createProblemDetails(
+        "about:blank",
+        "Bad Request",
+        400,
+        "No registered Stellar address was found for this account.",
+      );
+    }
+
+    // --- Build the sponsored trustline envelope ---
+    TelemetryService.logXdrGenerationStart({
+      traceId,
+      userId: payload.userId,
+      transactionType: "trustline",
+      stellarAddress: user.stellarAddress,
+      metadata: { vaultContractId },
+    });
+
+    const result = await new TrustlineService().buildSponsoredTrustline({
+      vaultContractId,
+      stellarAddress: user.stellarAddress,
+    });
 
     TelemetryService.logXdrGenerationSuccess({
       traceId,
-      userId: currentUserId,
+      userId: payload.userId,
       transactionType: "trustline",
-      currency: asset.code,
-      stellarAddress: account,
-      durationMs: elapsedTimer(),
+      stellarAddress: user.stellarAddress,
+      currency: result.asset.code,
+      metadata: {
+        vaultContractId,
+        sponsor: result.sponsor,
+      },
     });
 
     return NextResponse.json(
       {
         success: true,
-        xdr,
-        asset,
-        vaultContractId: vault || null,
+        data: {
+          envelopeXdr: result.envelopeXdr,
+          networkPassphrase: result.networkPassphrase,
+          asset: result.asset,
+          sponsor: result.sponsor,
+          account: result.account,
+          vaultContractId: result.vaultContractId,
+        },
       },
       { status: 200 },
     );
-  } catch (error: any) {
-    console.error("[SAVINGS_TRUSTLINE_ERROR]", error);
+  } catch (error) {
+    if (error instanceof TrustlineError) {
+      TelemetryService.logXdrGenerationFailure({
+        traceId,
+        transactionType: "trustline",
+        error,
+        errorCode: error.code,
+        errorMessage: error.message,
+        metadata: { vaultContractId: (error as { vaultContractId?: string }).vaultContractId },
+      });
 
-    TelemetryService.logXdrGenerationFailure({
-      traceId,
-      userId: currentUserId,
-      transactionType: "trustline",
-      currency: DEFAULT_TRUSTLINE_ASSET_CODE,
-      stellarAddress: requestedAccountId,
-      durationMs: elapsedTimer(),
-      errorCode: 500,
-      error,
-    });
-
-    const message = typeof error?.message === "string" ? error.message : "";
-    const isConfigurationError =
-      message.includes("is not configured") ||
-      message.includes("is not valid JSON") ||
-      message.includes("must be an object keyed by vault contract id");
-
-    if (isConfigurationError) {
       return createProblemDetails(
         "about:blank",
-        "Internal Server Error",
-        500,
-        "The savings trustline asset is not configured correctly",
+        problemTitleForStatus(error.status),
+        error.status,
+        error.message,
       );
     }
 
+    TelemetryService.logXdrGenerationFailure({
+      traceId,
+      transactionType: "trustline",
+      error,
+    });
+
+    console.error("[SAVINGS_TRUSTLINE_ERROR]", error);
     return createProblemDetails(
       "about:blank",
       "Internal Server Error",
       500,
-      "Failed to build sponsored savings trustline transaction",
+      "Failed to create the savings trustline.",
     );
   }
 }

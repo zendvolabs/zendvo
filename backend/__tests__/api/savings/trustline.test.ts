@@ -1,268 +1,229 @@
 import { NextRequest } from "next/server";
 import { POST } from "@/api/savings/trustline/route";
+import { db } from "@/lib/db";
 import { getAuthPayload } from "@/lib/auth-session";
-import { TrustlineService } from "@/lib/stellar/trustline_service";
+import { consumeRateLimit } from "@/lib/rate-limiter";
+import {
+  TrustlineError,
+  TrustlineService,
+} from "@/lib/stellar/trustline_service";
 
-const VALID_ACCOUNT_ID = "GDWF77422SKLZTBQT77BQEQLCIQY6PFTFZX5OFJTLAFFWJ2PK5WBOZAN";
-const OTHER_ACCOUNT_ID = "GBCZIB2HXQMPOWFAFUV5QWLNHJOC2DA264KWIBMPG4EHKB7B4O4RJKLX";
-const VALID_VAULT_ID = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR";
-const USDC_ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+const mockBuildSponsoredTrustline = jest.fn();
+
+jest.mock("@/lib/db", () => ({
+  db: {
+    query: {
+      users: {
+        findFirst: jest.fn(),
+      },
+    },
+  },
+}));
 
 jest.mock("@/lib/auth-session", () => ({
   getAuthPayload: jest.fn(),
 }));
 
-jest.mock("@/lib/stellar/trustline_service", () => ({
-  TrustlineService: {
-    buildSponsoredTrustlineXdr: jest.fn(),
-  },
+jest.mock("@/lib/rate-limiter", () => ({
+  consumeRateLimit: jest.fn(),
 }));
 
-const mockGetAuthPayload = getAuthPayload as jest.Mock;
-const mockBuildXdr = (
-  TrustlineService as jest.Mocked<typeof TrustlineService>
-).buildSponsoredTrustlineXdr as jest.Mock;
+jest.mock("@/lib/stellar/trustline_service", () => {
+  const actual = jest.requireActual("@/lib/stellar/trustline_service");
+  return {
+    ...actual,
+    TrustlineService: jest.fn().mockImplementation(() => ({
+      buildSponsoredTrustline: mockBuildSponsoredTrustline,
+    })),
+  };
+});
 
-function makeRequest(body: unknown) {
-  return new NextRequest("http://localhost/api/savings/trustline", {
+const STELLAR_ADDRESS =
+  "GDWF77422SKLZTBQT77BQEQLCIQY6PFTFZX5OFJTLAFFWJ2PK5WBOZAN";
+const VAULT_CONTRACT_ID =
+  "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR";
+
+const makeRequest = (body: unknown) =>
+  new NextRequest("http://localhost/api/savings/trustline", {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer token",
-    },
+    headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-}
 
 describe("POST /api/savings/trustline", () => {
-  const originalUsdcIssuer = process.env.STELLAR_USDC_ISSUER;
-  const originalVaultAssets = process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS;
-
   beforeEach(() => {
     jest.clearAllMocks();
-    process.env.STELLAR_USDC_ISSUER = USDC_ISSUER;
-    delete process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS;
-    delete process.env.SAVINGS_TRUSTLINE_ASSET_CODE;
-    delete process.env.SAVINGS_TRUSTLINE_ASSET_ISSUER;
-    mockGetAuthPayload.mockResolvedValue({ userId: "user-1" });
-    mockBuildXdr.mockResolvedValue("AAAAAgAAAAB-mock-xdr");
+    (consumeRateLimit as jest.Mock).mockReturnValue({
+      key: "savings-trustline:user-1",
+      count: 1,
+      limit: 20,
+      windowMs: 60_000,
+      remaining: 19,
+      resetMs: 60_000,
+      limited: false,
+    });
+    (getAuthPayload as jest.Mock).mockResolvedValue({
+      userId: "user-1",
+      email: "user@example.com",
+      role: "user",
+    });
+    (db.query.users.findFirst as jest.Mock).mockResolvedValue({
+      id: "user-1",
+      stellarAddress: STELLAR_ADDRESS,
+    });
+    mockBuildSponsoredTrustline.mockResolvedValue({
+      envelopeXdr: "AAAA-sponsored-envelope",
+      networkPassphrase: "Test SDF Network ; September 2015",
+      asset: { code: "USDC", issuer: STELLAR_ADDRESS },
+      sponsor: STELLAR_ADDRESS,
+      account: STELLAR_ADDRESS,
+      vaultContractId: VAULT_CONTRACT_ID,
+    });
   });
 
-  afterAll(() => {
-    if (originalUsdcIssuer === undefined) {
-      delete process.env.STELLAR_USDC_ISSUER;
-    } else {
-      process.env.STELLAR_USDC_ISSUER = originalUsdcIssuer;
-    }
-    if (originalVaultAssets === undefined) {
-      delete process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS;
-    } else {
-      process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS = originalVaultAssets;
-    }
-  });
+  it("returns 401 when the request is unauthenticated", async () => {
+    (getAuthPayload as jest.Mock).mockResolvedValue(null);
 
-  it("returns 401 when there is no auth payload", async () => {
-    mockGetAuthPayload.mockResolvedValue(null);
-
-    const res = await POST(makeRequest({ accountId: VALID_ACCOUNT_ID }));
-    const body = await res.json();
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
 
     expect(res.status).toBe(401);
-    expect(body.title).toBe("Unauthorized");
-    expect(mockBuildXdr).not.toHaveBeenCalled();
+    expect(json.title).toBe("Unauthorized");
+    expect(mockBuildSponsoredTrustline).not.toHaveBeenCalled();
   });
 
-  it("returns 400 when accountId is missing", async () => {
+  it("returns 429 when the per-user rate limit is exceeded", async () => {
+    (consumeRateLimit as jest.Mock).mockReturnValue({
+      key: "savings-trustline:user-1",
+      count: 21,
+      limit: 20,
+      windowMs: 60_000,
+      remaining: 0,
+      resetMs: 30_000,
+      limited: true,
+    });
+
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
+
+    expect(res.status).toBe(429);
+    expect(json.title).toBe("Too Many Requests");
+    expect(mockBuildSponsoredTrustline).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 when vaultContractId is missing", async () => {
     const res = await POST(makeRequest({}));
-    const body = await res.json();
+    const json = await res.json();
 
     expect(res.status).toBe(400);
-    expect(body.detail).toContain("accountId is required");
-    expect(mockBuildXdr).not.toHaveBeenCalled();
+    expect(json.detail).toContain("vaultContractId");
   });
 
-  it("returns 400 when accountId is not a Stellar public key", async () => {
-    const res = await POST(makeRequest({ accountId: "not-a-stellar-address" }));
-    const body = await res.json();
+  it("returns 400 when vaultContractId is not a contract id", async () => {
+    const res = await POST(makeRequest({ vaultContractId: "not-a-contract" }));
+    const json = await res.json();
 
     expect(res.status).toBe(400);
-    expect(body.detail).toContain("valid Stellar public key");
-    expect(mockBuildXdr).not.toHaveBeenCalled();
+    expect(json.detail).toContain("Invalid 'vaultContractId'");
+    expect(mockBuildSponsoredTrustline).not.toHaveBeenCalled();
   });
 
-  it("returns 400 when accountId is a contract address instead of an account", async () => {
-    const res = await POST(makeRequest({ accountId: VALID_VAULT_ID }));
-    const body = await res.json();
-
-    expect(res.status).toBe(400);
-    expect(body.detail).toContain("valid Stellar public key");
-  });
-
-  it("returns 400 when the body is not valid JSON", async () => {
+  it("returns 400 when the request body is not valid JSON", async () => {
     const request = new NextRequest("http://localhost/api/savings/trustline", {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: "Bearer token",
-      },
-      body: "{not-json",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
     });
 
     const res = await POST(request);
-    const body = await res.json();
+    const json = await res.json();
 
     expect(res.status).toBe(400);
-    expect(body.detail).toContain("accountId is required");
+    expect(json.detail).toContain("valid JSON");
   });
 
-  it("returns 400 when vaultContractId is not a contract address", async () => {
-    const res = await POST(
-      makeRequest({ accountId: VALID_ACCOUNT_ID, vaultContractId: "G-not-a-contract" }),
-    );
-    const body = await res.json();
+  it("returns 404 when the authenticated user no longer exists", async () => {
+    (db.query.users.findFirst as jest.Mock).mockResolvedValue(undefined);
 
-    expect(res.status).toBe(400);
-    expect(body.detail).toContain("valid Stellar contract address");
-    expect(mockBuildXdr).not.toHaveBeenCalled();
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
+
+    expect(res.status).toBe(404);
+    expect(json.title).toBe("Not Found");
   });
 
-  it("returns 200 with the sponsored XDR for a valid account", async () => {
-    const res = await POST(makeRequest({ accountId: VALID_ACCOUNT_ID }));
-    const body = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(body.success).toBe(true);
-    expect(body.xdr).toBe("AAAAAgAAAAB-mock-xdr");
-    expect(body.asset).toEqual({ code: "USDC", issuer: USDC_ISSUER });
-    expect(body.vaultContractId).toBeNull();
-    expect(mockBuildXdr).toHaveBeenCalledWith(
-      VALID_ACCOUNT_ID,
-      { code: "USDC", issuer: USDC_ISSUER },
-      { refreshSponsorAccount: true },
-    );
-  });
-
-  it("trims whitespace around the account id", async () => {
-    const res = await POST(makeRequest({ accountId: `  ${VALID_ACCOUNT_ID}  ` }));
-    const body = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(mockBuildXdr).toHaveBeenCalledWith(
-      VALID_ACCOUNT_ID,
-      expect.anything(),
-      expect.anything(),
-    );
-  });
-
-  it("returns 200 and echoes the requested vault contract id", async () => {
-    const res = await POST(
-      makeRequest({ accountId: VALID_ACCOUNT_ID, vaultContractId: VALID_VAULT_ID }),
-    );
-    const body = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(body.vaultContractId).toBe(VALID_VAULT_ID);
-  });
-
-  it("uses the per-vault asset override when one is configured", async () => {
-    const otherIssuer = "GB6XVH6WZT5WFN5ZR2D3W5OZBG2LGDJZQ2S4XW6JXMW2XKZ7E7KAFMZ5";
-    process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS = JSON.stringify({
-      [VALID_VAULT_ID]: { code: "USDY", issuer: otherIssuer },
+  it("returns 400 when the user has no registered Stellar address", async () => {
+    (db.query.users.findFirst as jest.Mock).mockResolvedValue({
+      id: "user-1",
+      stellarAddress: null,
     });
 
-    const res = await POST(
-      makeRequest({ accountId: VALID_ACCOUNT_ID, vaultContractId: VALID_VAULT_ID }),
-    );
-    const body = await res.json();
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
 
-    expect(res.status).toBe(200);
-    expect(body.asset).toEqual({ code: "USDY", issuer: otherIssuer });
-    expect(mockBuildXdr).toHaveBeenCalledWith(
-      VALID_ACCOUNT_ID,
-      { code: "USDY", issuer: otherIssuer },
-      { refreshSponsorAccount: true },
-    );
+    expect(res.status).toBe(400);
+    expect(json.detail).toContain("registered Stellar address");
+    expect(mockBuildSponsoredTrustline).not.toHaveBeenCalled();
   });
 
-  it("falls back to the default asset when the vault has no override", async () => {
-    process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS = JSON.stringify({
-      "COTHERCONTRACTID": { code: "USDY", issuer: USDC_ISSUER },
+  it("builds a sponsored trustline for the user's registered address", async () => {
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(json.success).toBe(true);
+    expect(json.data.envelopeXdr).toBe("AAAA-sponsored-envelope");
+    expect(json.data.asset).toEqual({
+      code: "USDC",
+      issuer: STELLAR_ADDRESS,
     });
-
-    const res = await POST(
-      makeRequest({ accountId: VALID_ACCOUNT_ID, vaultContractId: VALID_VAULT_ID }),
-    );
-    const body = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(body.asset).toEqual({ code: "USDC", issuer: USDC_ISSUER });
+    expect(json.data.vaultContractId).toBe(VAULT_CONTRACT_ID);
+    expect(TrustlineService).toHaveBeenCalledTimes(1);
+    expect(mockBuildSponsoredTrustline).toHaveBeenCalledWith({
+      vaultContractId: VAULT_CONTRACT_ID,
+      stellarAddress: STELLAR_ADDRESS,
+    });
   });
 
-  it("returns 500 when the savings asset issuer is not configured", async () => {
-    delete process.env.STELLAR_USDC_ISSUER;
-    delete process.env.SAVINGS_TRUSTLINE_ASSET_ISSUER;
+  it("maps a trustline configuration error to a problem response", async () => {
+    mockBuildSponsoredTrustline.mockRejectedValue(
+      new TrustlineError(
+        "STELLAR_SPONSOR_SECRET is not configured.",
+        "CONFIGURATION_ERROR",
+        500,
+      ),
+    );
 
-    const res = await POST(makeRequest({ accountId: VALID_ACCOUNT_ID }));
-    const body = await res.json();
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
 
     expect(res.status).toBe(500);
-    expect(body.title).toBe("Internal Server Error");
-    expect(body.detail).toContain("not configured correctly");
-    expect(mockBuildXdr).not.toHaveBeenCalled();
+    expect(json.detail).toContain("STELLAR_SPONSOR_SECRET");
   });
 
-  it("returns 500 when the per-vault asset overrides are not valid JSON", async () => {
-    process.env.SAVINGS_VAULT_TRUSTLINE_ASSETS = "{not-json";
+  it("maps an unreachable sponsor account to 502", async () => {
+    mockBuildSponsoredTrustline.mockRejectedValue(
+      new TrustlineError(
+        "Unable to load the platform sponsor account from Horizon.",
+        "SPONSOR_ACCOUNT_UNAVAILABLE",
+        502,
+      ),
+    );
 
-    const res = await POST(makeRequest({ accountId: VALID_ACCOUNT_ID }));
-    const body = await res.json();
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
+
+    expect(res.status).toBe(502);
+    expect(json.title).toBe("Bad Gateway");
+  });
+
+  it("returns 500 for unexpected failures without leaking details", async () => {
+    mockBuildSponsoredTrustline.mockRejectedValue(new Error("boom"));
+
+    const res = await POST(makeRequest({ vaultContractId: VAULT_CONTRACT_ID }));
+    const json = await res.json();
 
     expect(res.status).toBe(500);
-    expect(body.detail).toContain("not configured correctly");
-    expect(mockBuildXdr).not.toHaveBeenCalled();
-  });
-
-  it("returns 500 when the service fails to build the transaction", async () => {
-    mockBuildXdr.mockRejectedValueOnce(new Error("Horizon unreachable"));
-
-    const res = await POST(makeRequest({ accountId: VALID_ACCOUNT_ID }));
-    const body = await res.json();
-
-    expect(res.status).toBe(500);
-    expect(body.title).toBe("Internal Server Error");
-    expect(body.detail).toBe(
-      "Failed to build sponsored savings trustline transaction",
-    );
-    expect(body.detail).not.toContain("Horizon unreachable");
-  });
-
-  it("returns 500 with a generic detail when the error has no message", async () => {
-    mockBuildXdr.mockRejectedValueOnce({});
-
-    const res = await POST(makeRequest({ accountId: OTHER_ACCOUNT_ID }));
-    const body = await res.json();
-
-    expect(res.status).toBe(500);
-    expect(body.detail).toBe(
-      "Failed to build sponsored savings trustline transaction",
-    );
-  });
-
-  it("rejects a non-string accountId", async () => {
-    const res = await POST(makeRequest({ accountId: 42 }));
-    const body = await res.json();
-
-    expect(res.status).toBe(400);
-    expect(body.detail).toBe("accountId must be a string");
-  });
-
-  it("rejects a non-string vaultContractId", async () => {
-    const res = await POST(
-      makeRequest({ accountId: VALID_ACCOUNT_ID, vaultContractId: 42 }),
-    );
-    const body = await res.json();
-
-    expect(res.status).toBe(400);
-    expect(body.detail).toBe("vaultContractId must be a string");
+    expect(json.detail).toBe("Failed to create the savings trustline.");
   });
 });

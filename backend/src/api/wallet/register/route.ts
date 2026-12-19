@@ -1,17 +1,75 @@
 import { NextRequest, NextResponse } from "next/server";
 import { StrKey } from "@stellar/stellar-sdk";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { users } from "@/lib/db/schema";
 import { getAuthPayload } from "@/lib/auth-session";
 import { createProblemDetails } from "@/lib/api-utils";
 
-/** PostgreSQL unique-constraint violation error code. */
 const PG_UNIQUE_VIOLATION = "23505";
+const WALLET_ADDRESS_CONSTRAINT = "users_stellar_address_unique";
+
+function isWalletAddressUniqueViolation(error: unknown): boolean {
+  const visited = new Set<object>();
+  let current: unknown = error;
+
+  while (
+    current !== null &&
+    typeof current === "object" &&
+    !visited.has(current)
+  ) {
+    visited.add(current);
+    const candidate = current as {
+      code?: unknown;
+      constraint?: unknown;
+      detail?: unknown;
+      cause?: unknown;
+    };
+
+    if (candidate.code === PG_UNIQUE_VIOLATION) {
+      const constraint =
+        typeof candidate.constraint === "string" ? candidate.constraint : "";
+      const detail =
+        typeof candidate.detail === "string" ? candidate.detail : "";
+
+      if (!constraint && !detail) {
+        return true;
+      }
+
+      return (
+        constraint === WALLET_ADDRESS_CONSTRAINT ||
+        detail.includes("stellar_address")
+      );
+    }
+
+    current = candidate.cause;
+  }
+
+  return false;
+}
+
+function walletAlreadyRegisteredResponse() {
+  return createProblemDetails(
+    "about:blank",
+    "Conflict",
+    409,
+    "Wallet already registered for this account",
+  );
+}
+
+function alreadyRegisteredResponse(stellarAddress: string) {
+  return NextResponse.json(
+    {
+      success: true,
+      message: "Stellar address already registered",
+      stellarAddress,
+    },
+    { status: 200 },
+  );
+}
 
 export async function POST(request: NextRequest) {
   try {
-    // 1. Require authentication
     const payload = await getAuthPayload(request);
     if (!payload) {
       return createProblemDetails(
@@ -22,9 +80,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { userId } = payload;
-
-    // 2. Parse request body — a non-object or null body is treated as empty
     let body: unknown;
     try {
       body = await request.json();
@@ -47,9 +102,7 @@ export async function POST(request: NextRequest) {
     }
 
     const address = stellarAddress.trim();
-
-    // 3. Validate Stellar Ed25519 public key format
-    if (!StrKey.isValidEd25519PublicKey(address)) {
+    if (!address.startsWith("G") || !StrKey.isValidEd25519PublicKey(address)) {
       return createProblemDetails(
         "about:blank",
         "Bad Request",
@@ -58,11 +111,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 4. Fetch the current user's record
     const [user] = await db
       .select({ id: users.id, stellarAddress: users.stellarAddress })
       .from(users)
-      .where(eq(users.id, userId));
+      .where(eq(users.id, payload.userId));
 
     if (!user) {
       return createProblemDetails(
@@ -73,25 +125,24 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 5. Idempotency: if the same address is already registered for this user, return 200
     if (user.stellarAddress === address) {
-      return NextResponse.json(
-        {
-          success: true,
-          message: "Stellar address already registered",
-          stellarAddress: address,
-        },
-        { status: 200 },
-      );
+      return alreadyRegisteredResponse(address);
     }
 
-    // 6. Uniqueness: check whether a *different* user already owns this address
+    if (user.stellarAddress) {
+      return walletAlreadyRegisteredResponse();
+    }
+
     const [existingOwner] = await db
       .select({ id: users.id })
       .from(users)
       .where(eq(users.stellarAddress, address));
 
     if (existingOwner) {
+      if (existingOwner.id === payload.userId) {
+        return alreadyRegisteredResponse(address);
+      }
+
       return createProblemDetails(
         "about:blank",
         "Conflict",
@@ -100,61 +151,54 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 7. Persist the address — handle a concurrent unique-constraint violation
     try {
       const updated = await db
         .update(users)
         .set({ stellarAddress: address, updatedAt: new Date() })
-        .where(eq(users.id, userId))
+        .where(and(eq(users.id, payload.userId), isNull(users.stellarAddress)))
         .returning({ id: users.id });
 
-      // The user was deleted between our lookup (step 4) and this update.
       if (updated.length === 0) {
-        return createProblemDetails(
-          "about:blank",
-          "Not Found",
-          404,
-          "User not found",
-        );
-      }
-    } catch (updateError: unknown) {
-      // Another request won the race and claimed this address between our
-      // uniqueness check (step 6) and this update. Re-read to distinguish
-      // between our own user winning the race (idempotent 200) and a
-      // different user claiming the address (conflict 409).
-      const code =
-        updateError !== null &&
-        typeof updateError === "object" &&
-        "code" in updateError
-          ? (updateError as { code: string }).code
-          : null;
-
-      if (code === PG_UNIQUE_VIOLATION) {
         const [refreshed] = await db
           .select({ id: users.id, stellarAddress: users.stellarAddress })
           .from(users)
-          .where(eq(users.id, userId));
+          .where(eq(users.id, payload.userId));
 
-        if (refreshed?.stellarAddress === address) {
-          return NextResponse.json(
-            {
-              success: true,
-              message: "Stellar address already registered",
-              stellarAddress: address,
-            },
-            { status: 200 },
+        if (!refreshed) {
+          return createProblemDetails(
+            "about:blank",
+            "Not Found",
+            404,
+            "User not found",
           );
         }
 
-        return createProblemDetails(
-          "about:blank",
-          "Conflict",
-          409,
-          "Stellar address is already registered to another account",
-        );
+        if (refreshed.stellarAddress === address) {
+          return alreadyRegisteredResponse(address);
+        }
+
+        return walletAlreadyRegisteredResponse();
+      }
+    } catch (error: unknown) {
+      if (!isWalletAddressUniqueViolation(error)) {
+        throw error;
       }
 
-      throw updateError;
+      const [refreshed] = await db
+        .select({ id: users.id, stellarAddress: users.stellarAddress })
+        .from(users)
+        .where(eq(users.id, payload.userId));
+
+      if (refreshed?.stellarAddress === address) {
+        return alreadyRegisteredResponse(address);
+      }
+
+      return createProblemDetails(
+        "about:blank",
+        "Conflict",
+        409,
+        "Stellar address is already registered to another account",
+      );
     }
 
     return NextResponse.json(
