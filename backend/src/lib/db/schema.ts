@@ -71,6 +71,16 @@ export const users = pgTable(
   },
 );
 
+/** One-time Stellar account activation entitlement, locked to its first address. */
+export const walletActivations = pgTable("wallet_activations", {
+  userId: uuid("user_id").primaryKey().references(() => users.id),
+  stellarAddress: text("stellar_address").notNull(),
+  status: text("status").notNull().default("pending"),
+  leaseExpiresAt: timestamp("lease_expires_at").notNull(),
+  activatedAt: timestamp("activated_at"),
+  transactionHash: text("transaction_hash"),
+});
+
 export const emailVerifications = pgTable(
   "email_verifications",
   {

@@ -69,6 +69,12 @@ import { POST as uploadImagePost } from "./api/upload/image/route";
 
 // Gifts
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
+import { POST as walletRegisterPost } from "./api/wallet/register/route";
+import { POST as walletActivatePost } from "./api/wallet/activate/route";
+import {
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+} from "./lib/middleware/signature_validator";
 
 // Dashboard
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
@@ -141,6 +147,15 @@ apiRouter.post(
 
 // Users routes
 apiRouter.get("/api/users/resolve", makeExpressHandler(resolveRecipientGet));
+
+// Wallet routes
+apiRouter.post(
+  "/api/wallet/register",
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+  makeExpressHandler(walletRegisterPost),
+);
+apiRouter.post("/api/wallet/activate", makeExpressHandler(walletActivatePost));
 
 // Upload routes
 apiRouter.post(
