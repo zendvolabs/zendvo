@@ -78,7 +78,7 @@ function readSecretKey(): string {
       "Stripe is not configured. Set STRIPE_SECRET_KEY on the server.",
     );
   }
-  if (!/^(sk|rk)_(test|live)_/.test(secretKey)) {
+  if (!/^(sk|rk)_(test|live)_.+/.test(secretKey)) {
     throw new StripeConfigurationError(
       "Stripe is not configured correctly. STRIPE_SECRET_KEY must be a Stripe secret or restricted key.",
     );
@@ -141,18 +141,24 @@ function normalizeCurrency(currency: string): string {
 }
 
 function validateUrl(value: string, field: string): string {
+  // Swap the literal Stripe template for a plain marker before parsing, so
+  // URL encoding cannot touch it. An already-encoded occurrence in the
+  // input is data, not the template, and stays encoded.
+  const template = "{CHECKOUT_SESSION_ID}";
+  let marker = "__CHECKOUT_SESSION_ID_TEMPLATE__";
+  while (value.includes(marker)) {
+    marker = `_${marker}_`;
+  }
   let url: URL;
   try {
-    url = new URL(value);
+    url = new URL(value.replaceAll(template, marker));
   } catch {
     throw new StripeServiceError(`${field} must be a valid URL.`);
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new StripeServiceError(`${field} must use http or https.`);
   }
-  return url
-    .toString()
-    .replaceAll("%7BCHECKOUT_SESSION_ID%7D", "{CHECKOUT_SESSION_ID}");
+  return url.toString().replaceAll(marker, template);
 }
 
 function requestOptions(idempotencyKey?: string): Stripe.RequestOptions | undefined {

@@ -43,6 +43,9 @@ describe("stripeService", () => {
   });
 
   it("rejects an invalid secret key shape without calling Stripe", async () => {
+    process.env = { ...originalEnv, STRIPE_SECRET_KEY: "sk_test_" };
+    expect(isStripeConfigured()).toBe(false);
+
     process.env = { ...originalEnv, STRIPE_SECRET_KEY: "not-a-stripe-key" };
 
     expect(isStripeConfigured()).toBe(false);
@@ -97,7 +100,8 @@ describe("stripeService", () => {
     await service.createCheckoutSession({
       amountInMinorUnits: 5000,
       currency: "usd",
-      successUrl: "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}",
+      successUrl:
+          "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}?state=%7BCHECKOUT_SESSION_ID%7D",
       cancelUrl: "https://zendvo.example/gifts/cancel",
       giftId: "gift-2",
       customerEmail: "sender@example.com",
@@ -117,7 +121,7 @@ describe("stripeService", () => {
           }),
         ],
         success_url:
-          "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}",
+          "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}?state=%7BCHECKOUT_SESSION_ID%7D",
         metadata: { giftId: "gift-2" },
       }),
       undefined,
