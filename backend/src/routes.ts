@@ -73,6 +73,7 @@ import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
+
 export const apiRouter = Router();
 
 // Gifts routes
@@ -82,17 +83,7 @@ apiRouter.post(
 );
 apiRouter.post("/api/gifts/appreciate", makeExpressHandler(giftAppreciatePost));
 
-// Dashboard routes
-apiRouter.get(
-  "/api/dashboard/gifts",
-  makeExpressHandler(dashboardGiftsGet),
-);
-apiRouter.get(
-  "/api/dashboard/stats",
-  makeExpressHandler(dashboardStatsGet),
-);
 
-// Authentication routes
 apiRouter.post("/api/auth", makeExpressHandler(authPost));
 apiRouter.post("/api/auth/action-otp/send", makeExpressHandler(actionOtpPost));
 apiRouter.post("/api/auth/action-otp", makeExpressHandler(actionOtpPost));
