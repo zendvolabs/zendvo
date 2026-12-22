@@ -81,7 +81,7 @@ function validateSavingsInput(
 ): ValidatedSavingsInput | { error: string } {
   const amount = Number(input.amount);
   const currency = input.currency?.trim().toUpperCase() || "USDC";
-  const transactionHash = input.transactionHash?.trim();
+  const transactionHash = input.transactionHash?.trim().toLowerCase();
 
   if (!input.userId?.trim()) {
     return { error: "userId is required" };
@@ -92,8 +92,8 @@ function validateSavingsInput(
   if (!Number.isFinite(amount) || amount <= 0) {
     return { error: "Amount must be greater than zero" };
   }
-  if (!currency) {
-    return { error: "Currency is required" };
+  if (currency !== "USDC") {
+    return { error: "Savings transactions must be denominated in USDC" };
   }
   if (
     !transactionHash ||
@@ -164,6 +164,97 @@ async function ensureSavingsWallet(
   return created;
 }
 
+type SavingsHistoryRecord = typeof savingsHistory.$inferSelect;
+
+/**
+ * Verifies that an existing `savings_history` row describes the same
+ * immutable transaction details before it is replayed or transitioned, so a
+ * hash cannot be reused for a different deposit or withdrawal.
+ */
+function assertMatchingSavingsRecord(
+  existing: SavingsHistoryRecord,
+  expected: {
+    userId: string;
+    type: SavingsTransactionType;
+    amount: number;
+    currency: string;
+    vaultContractId?: string;
+  },
+): void {
+  if (existing.userId !== expected.userId) {
+    throw new Error("Transaction hash already claimed by another user");
+  }
+  if (
+    existing.type !== expected.type ||
+    Number(existing.amount) !== expected.amount ||
+    existing.currency !== expected.currency
+  ) {
+    throw new Error("Transaction hash already recorded with different details");
+  }
+  if (
+    expected.vaultContractId &&
+    existing.vaultContractId !== expected.vaultContractId
+  ) {
+    throw new Error("Transaction hash already recorded for another vault");
+  }
+}
+
+/**
+ * Upserts the wallet ledger (`transactions`) row for a savings hash. Savings
+ * entries use the `blockchain_submission` type so the generic transaction
+ * verifier never treats them as incoming wallet deposits; terminal outcomes
+ * recorded without a prior pending call still get a ledger row.
+ */
+async function upsertSavingsLedgerEntry(
+  tx: DbTransaction,
+  entry: {
+    userId: string;
+    amount: number;
+    currency: string;
+    transactionHash: string;
+    walletId?: string | null;
+    reference?: string | null;
+    provider?: string | null;
+    status: "pending" | "completed" | "failed";
+  },
+): Promise<void> {
+  const [existingLedger] = await tx
+    .select()
+    .from(transactions)
+    .where(eq(transactions.blockchainTxHash, entry.transactionHash))
+    .for("update");
+
+  if (existingLedger) {
+    if (existingLedger.userId !== entry.userId) {
+      throw new Error("Transaction hash already claimed by another user");
+    }
+    await tx
+      .update(transactions)
+      .set({
+        status:
+          entry.status === "pending" && existingLedger.status !== "pending"
+            ? existingLedger.status
+            : entry.status,
+        walletId: existingLedger.walletId ?? entry.walletId ?? null,
+        updatedAt: new Date(),
+      })
+      .where(eq(transactions.id, existingLedger.id));
+    return;
+  }
+
+  await tx.insert(transactions).values({
+    userId: entry.userId,
+    walletId: entry.walletId ?? null,
+    type: "blockchain_submission",
+    status: entry.status,
+    amount: entry.amount,
+    currency: entry.currency,
+    reference: entry.reference ?? null,
+    provider: entry.provider ?? "soroban",
+    blockchainTxHash: entry.transactionHash,
+  });
+}
+
 /**
  * Records a pending on-chain savings deposit or withdrawal.
  *
@@ -189,18 +280,13 @@ export async function recordPendingSavingsTransaction(
         where: eq(savingsHistory.transactionHash, transactionHash),
       });
       if (existing) {
-        if (existing.userId !== userId) {
-          throw new Error("Transaction hash already claimed by another user");
-        }
-        if (
-          existing.type !== type ||
-          Number(existing.amount) !== amount ||
-          existing.currency !== currency
-        ) {
-          throw new Error(
-            "Transaction hash already recorded with different details",
-          );
-        }
+        assertMatchingSavingsRecord(existing, {
+          userId,
+          type,
+          amount,
+          currency,
+          vaultContractId: input.vaultContractId?.trim() || undefined,
+        });
         return { transaction: existing, duplicate: true };
       }
 
@@ -219,31 +305,25 @@ export async function recordPendingSavingsTransaction(
         throw new Error("Vault contract id is required");
       }
 
-      const existingLedger = await tx.query.transactions.findFirst({
-        where: eq(transactions.blockchainTxHash, transactionHash),
-      });
-      if (existingLedger && existingLedger.userId !== userId) {
-        throw new Error("Transaction hash already claimed by another user");
+      let walletId = input.walletId ?? null;
+      if (walletId) {
+        const wallet = await findSavingsWallet(tx, userId, currency, walletId);
+        if (!wallet) {
+          throw new Error("Wallet not found for savings transaction");
+        }
+        walletId = wallet.id;
       }
 
-      let ledgerId = existingLedger?.id ?? null;
-      if (!ledgerId) {
-        const [ledger] = await tx
-          .insert(transactions)
-          .values({
-            userId,
-            walletId: input.walletId ?? null,
-            type,
-            status: "pending",
-            amount,
-            currency,
-            reference: input.reference?.trim() || null,
-            provider: input.provider?.trim() || "soroban",
-            blockchainTxHash: transactionHash,
-          })
-          .returning({ id: transactions.id });
-        ledgerId = ledger?.id ?? null;
-      }
+      await upsertSavingsLedgerEntry(tx, {
+        userId,
+        amount,
+        currency,
+        transactionHash,
+        walletId,
+        reference: input.reference?.trim() || null,
+        provider: input.provider?.trim() || null,
+        status: "pending",
+      });
 
       const [inserted] = await tx
         .insert(savingsHistory)
@@ -261,11 +341,7 @@ export async function recordPendingSavingsTransaction(
         throw new Error("Failed to insert savings history entry");
       }
 
-      return {
-        transaction: inserted,
-        ledgerId,
-        duplicate: false,
-      };
+      return { transaction: inserted, duplicate: false };
     });
 
     revalidatePath("/dashboard");
@@ -305,23 +381,18 @@ export async function recordSuccessfulSavingsTransaction(
         .for("update");
 
       if (existing) {
-        if (existing.userId !== userId) {
-          throw new Error("Transaction hash already claimed by another user");
-        }
+        assertMatchingSavingsRecord(existing, {
+          userId,
+          type,
+          amount,
+          currency,
+          vaultContractId: input.vaultContractId?.trim() || undefined,
+        });
         if (existing.status === "completed") {
           return { transaction: existing, balance: null, duplicate: true };
         }
         if (existing.status === "failed") {
           throw new Error("Cannot complete a failed savings transaction");
-        }
-        if (
-          existing.type !== type ||
-          Number(existing.amount) !== amount ||
-          existing.currency !== currency
-        ) {
-          throw new Error(
-            "Transaction hash already recorded with different details",
-          );
         }
       }
 
@@ -343,6 +414,7 @@ export async function recordSuccessfulSavingsTransaction(
       }
 
       // Move value between the wallet ledger and the savings balance.
+      let ledgerWalletId: string | null = input.walletId ?? null;
       if (type === "deposit") {
         const wallet = await findSavingsWallet(
           tx,
@@ -356,6 +428,7 @@ export async function recordSuccessfulSavingsTransaction(
         if (Number(wallet.balance) < amount) {
           throw new Error("Insufficient wallet balance for savings deposit");
         }
+        ledgerWalletId = wallet.id;
         await tx
           .update(wallets)
           .set({
@@ -368,6 +441,7 @@ export async function recordSuccessfulSavingsTransaction(
           throw new Error("Insufficient savings balance for withdrawal");
         }
         const wallet = await ensureSavingsWallet(tx, userId, currency);
+        ledgerWalletId = wallet.id;
         await tx
           .update(wallets)
           .set({
@@ -425,15 +499,16 @@ export async function recordSuccessfulSavingsTransaction(
         throw new Error("Failed to record savings history entry");
       }
 
-      await tx
-        .update(transactions)
-        .set({ status: "completed", updatedAt: new Date() })
-        .where(
-          and(
-            eq(transactions.blockchainTxHash, transactionHash),
-            eq(transactions.userId, userId),
-          ),
-        );
+      await upsertSavingsLedgerEntry(tx, {
+        userId,
+        amount,
+        currency,
+        transactionHash,
+        walletId: ledgerWalletId,
+        reference: input.reference?.trim() || null,
+        provider: input.provider?.trim() || null,
+        status: "completed",
+      });
 
       return {
         transaction,
@@ -482,9 +557,13 @@ export async function recordFailedSavingsTransaction(
         .for("update");
 
       if (existing) {
-        if (existing.userId !== userId) {
-          throw new Error("Transaction hash already claimed by another user");
-        }
+        assertMatchingSavingsRecord(existing, {
+          userId,
+          type,
+          amount,
+          currency,
+          vaultContractId: input.vaultContractId?.trim() || undefined,
+        });
         if (existing.status === "completed") {
           throw new Error("Cannot mark a completed savings transaction as failed");
         }
@@ -508,6 +587,15 @@ export async function recordFailedSavingsTransaction(
         user.vaultContractId;
       if (!vaultContractId) {
         throw new Error("Vault contract id is required");
+      }
+
+      let walletId = input.walletId ?? null;
+      if (walletId) {
+        const wallet = await findSavingsWallet(tx, userId, currency, walletId);
+        if (!wallet) {
+          throw new Error("Wallet not found for savings transaction");
+        }
+        walletId = wallet.id;
       }
 
       const transaction = existing
@@ -541,15 +629,16 @@ export async function recordFailedSavingsTransaction(
         throw new Error("Failed to record savings history entry");
       }
 
-      await tx
-        .update(transactions)
-        .set({ status: "failed", updatedAt: new Date() })
-        .where(
-          and(
-            eq(transactions.blockchainTxHash, transactionHash),
-            eq(transactions.userId, userId),
-          ),
-        );
+      await upsertSavingsLedgerEntry(tx, {
+        userId,
+        amount,
+        currency,
+        transactionHash,
+        walletId,
+        reference: input.reference?.trim() || null,
+        provider: input.provider?.trim() || null,
+        status: "failed",
+      });
 
       return { transaction, duplicate: false };
     });
