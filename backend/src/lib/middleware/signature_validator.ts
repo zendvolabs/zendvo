@@ -39,7 +39,7 @@ const NONCE_RETENTION_SECONDS = SIGNATURE_WINDOW_SECONDS * 2 + 1;
 function sendProblem(res: Response, status: number, detail: string): void {
   const title = status === 400 ? "Bad Request" : status === 413 ? "Payload Too Large" : status >= 500 ? "Internal Server Error" : "Unauthorized";
   res.setHeader?.("Content-Type", "application/problem+json");
-  res.status(status).json({ type: "about:blank", title, status, detail });
+  res.status(status).json({ type: "about:blank", title, status, detail, error: detail });
 }
 
 class RequestBodyTooLargeError extends Error {}
