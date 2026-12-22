@@ -11,7 +11,6 @@ import {
   bankAccounts,
 } from "@/lib/db/schema";
 import { eq, and, or, isNull } from "drizzle-orm";
-import { buildSorobanCancelGiftTx, SorobanTxError } from "@/lib/soroban";
 import {
   AuditEventType,
   logAuditEvent,
@@ -129,17 +128,11 @@ export async function deleteAccount(
           continue;
         }
 
-        const sorobanResult = buildSorobanCancelGiftTx({
-          giftId: gift.id,
-          senderAddress: gift.senderId,
-        });
-
         await db
           .update(gifts)
           .set({
             status: "failed",
             updatedAt: now,
-            blockchainTxHash: sorobanResult.txHash || gift.blockchainTxHash,
           })
           .where(eq(gifts.id, gift.id));
 
@@ -147,7 +140,6 @@ export async function deleteAccount(
         blockchainResults.push({
           giftId: gift.id,
           direction: "sent",
-          txHash: sorobanResult.txHash,
           success: true,
         });
 
@@ -160,7 +152,6 @@ export async function deleteAccount(
             amount: gift.amount,
             currency: gift.currency,
             direction: "sent",
-            blockchainTxHash: sorobanResult.txHash,
           },
           message: `Gift ${gift.id} cancelled due to account deletion (sender)`,
         });
@@ -169,11 +160,9 @@ export async function deleteAccount(
           `[ACCOUNT_DELETION] Failed to cancel sent gift ${gift.id}:`,
           error
         );
-        const errorMsg = error instanceof SorobanTxError
+        const errorMsg = error instanceof Error
           ? error.message
-          : error instanceof Error
-            ? error.message
-            : "Unknown error";
+          : "Unknown error";
         blockchainResults.push({
           giftId: gift.id,
           direction: "sent",
@@ -186,17 +175,11 @@ export async function deleteAccount(
     for (const gift of unclaimedReceivedGifts) {
       try {
         if (gift.senderId) {
-          const sorobanResult = buildSorobanCancelGiftTx({
-            giftId: gift.id,
-            senderAddress: gift.senderId,
-          });
-
           await db
             .update(gifts)
             .set({
               status: "failed",
               updatedAt: now,
-              blockchainTxHash: sorobanResult.txHash || gift.blockchainTxHash,
             })
             .where(eq(gifts.id, gift.id));
 
@@ -204,7 +187,6 @@ export async function deleteAccount(
           blockchainResults.push({
             giftId: gift.id,
             direction: "received",
-            txHash: sorobanResult.txHash,
             success: true,
           });
 
@@ -218,7 +200,6 @@ export async function deleteAccount(
               currency: gift.currency,
               direction: "received",
               senderId: gift.senderId,
-              blockchainTxHash: sorobanResult.txHash,
             },
             message: `Gift ${gift.id} refunded to sender due to recipient account deletion`,
           });
@@ -254,10 +235,8 @@ export async function deleteAccount(
           `[ACCOUNT_DELETION] Failed to cancel received gift ${gift.id}:`,
           error
         );
-        const errorMsg = error instanceof SorobanTxError
+        const errorMsg = error instanceof Error
           ? error.message
-          : error instanceof Error
-            ? error.message
             : "Unknown error";
         blockchainResults.push({
           giftId: gift.id,
