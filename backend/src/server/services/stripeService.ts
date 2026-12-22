@@ -145,9 +145,16 @@ function validateUrl(value: string, field: string): string {
   // URL encoding cannot touch it. An already-encoded occurrence in the
   // input is data, not the template, and stays encoded.
   const template = "{CHECKOUT_SESSION_ID}";
-  // Longer than the input, so it cannot already occur in it. Building it
-  // directly avoids searching the value again for every extra underscore.
-  const marker = `__CHECKOUT_SESSION_ID_TEMPLATE_${"_".repeat(value.length)}__`;
+  // Pick a short marker that is not already in the value, in one scan.
+  // The marker stays short however long the URL is and however many
+  // templates it contains, so swapping it in never expands the input.
+  const usedSuffixes = new Set<number>();
+  for (const match of value.matchAll(/__checkout_session_id_(\d{1,9})__/g)) {
+    usedSuffixes.add(Number(match[1]));
+  }
+  let suffix = 0;
+  while (usedSuffixes.has(suffix)) suffix += 1;
+  const marker = `__checkout_session_id_${suffix}__`;
   let url: URL;
   try {
     url = new URL(value.replaceAll(template, marker));

@@ -155,6 +155,31 @@ describe("stripeService", () => {
     );
   });
 
+  it("keeps many templates and marker-like data intact", async () => {
+    const client = mockClient();
+    client.checkout.sessions.create.mockResolvedValue({
+      id: "cs_123",
+      url: "https://checkout.stripe.com/example",
+    });
+    const service = createStripeService(client as never);
+    const templates = "{CHECKOUT_SESSION_ID}/".repeat(256);
+    const successUrl =
+      `https://zendvo.example/${templates}` +
+      "?state=__checkout_session_id_0__&next=__checkout_session_id_1__";
+
+    await service.createCheckoutSession({
+      amountInMinorUnits: 100,
+      currency: "usd",
+      successUrl,
+      cancelUrl: "https://zendvo.example/cancel",
+    });
+
+    expect(client.checkout.sessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({ success_url: successUrl }),
+      undefined,
+    );
+  });
+
   it("reports paid payment intent and checkout statuses", async () => {
     const client = mockClient();
     client.paymentIntents.retrieve.mockResolvedValue({
