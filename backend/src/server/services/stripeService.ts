@@ -78,7 +78,7 @@ function readSecretKey(): string {
       "Stripe is not configured. Set STRIPE_SECRET_KEY on the server.",
     );
   }
-  if (!/^(sk|rk)_(test|live)_.+/.test(secretKey)) {
+  if (!/^(sk|rk)_(test|live)_\S+$/.test(secretKey)) {
     throw new StripeConfigurationError(
       "Stripe is not configured correctly. STRIPE_SECRET_KEY must be a Stripe secret or restricted key.",
     );
@@ -145,10 +145,9 @@ function validateUrl(value: string, field: string): string {
   // URL encoding cannot touch it. An already-encoded occurrence in the
   // input is data, not the template, and stays encoded.
   const template = "{CHECKOUT_SESSION_ID}";
-  let marker = "__CHECKOUT_SESSION_ID_TEMPLATE__";
-  while (value.includes(marker)) {
-    marker = `_${marker}_`;
-  }
+  // Longer than the input, so it cannot already occur in it. Building it
+  // directly avoids searching the value again for every extra underscore.
+  const marker = `__CHECKOUT_SESSION_ID_TEMPLATE_${"_".repeat(value.length)}__`;
   let url: URL;
   try {
     url = new URL(value.replaceAll(template, marker));

@@ -46,6 +46,9 @@ describe("stripeService", () => {
     process.env = { ...originalEnv, STRIPE_SECRET_KEY: "sk_test_" };
     expect(isStripeConfigured()).toBe(false);
 
+    process.env = { ...originalEnv, STRIPE_SECRET_KEY: "sk_test_ abc" };
+    expect(isStripeConfigured()).toBe(false);
+
     process.env = { ...originalEnv, STRIPE_SECRET_KEY: "not-a-stripe-key" };
 
     expect(isStripeConfigured()).toBe(false);
@@ -123,6 +126,30 @@ describe("stripeService", () => {
         success_url:
           "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}?state=%7BCHECKOUT_SESSION_ID%7D",
         metadata: { giftId: "gift-2" },
+      }),
+      undefined,
+    );
+  });
+
+  it("keeps the template when the URL already contains long marker-like text", async () => {
+    const client = mockClient();
+    client.checkout.sessions.create.mockResolvedValue({
+      id: "cs_123",
+      url: "https://checkout.stripe.com/example",
+    });
+    const service = createStripeService(client as never);
+    const state = `${"_".repeat(64)}CHECKOUT_SESSION_ID_TEMPLATE${"_".repeat(64)}`;
+
+    await service.createCheckoutSession({
+      amountInMinorUnits: 100,
+      currency: "usd",
+      successUrl: `https://zendvo.example/success/{CHECKOUT_SESSION_ID}?state=${state}`,
+      cancelUrl: "https://zendvo.example/cancel",
+    });
+
+    expect(client.checkout.sessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success_url: `https://zendvo.example/success/{CHECKOUT_SESSION_ID}?state=${state}`,
       }),
       undefined,
     );
