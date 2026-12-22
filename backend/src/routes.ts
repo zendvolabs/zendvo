@@ -73,6 +73,9 @@ import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
+// Webhooks
+import { POST as sep24WebhookPost } from "./api/webhooks/sep24/route";
+
 export const apiRouter = Router();
 
 // Gifts routes
@@ -143,4 +146,10 @@ apiRouter.post(
   "/api/upload/image",
   limitUploadSize,
   makeExpressHandler(uploadImagePost),
+);
+
+// Webhook routes
+apiRouter.post(
+  "/api/webhooks/sep24",
+  makeExpressHandler(sep24WebhookPost),
 );
