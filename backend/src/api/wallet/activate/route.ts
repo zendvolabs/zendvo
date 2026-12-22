@@ -51,7 +51,7 @@ export async function POST(request: NextRequest) {
       if ((error as { response?: { status?: number } })?.response?.status !== 404) throw error;
     }
     const sourceAccount = await server.loadAccount(source.publicKey());
-    const transaction = new TransactionBuilder(sourceAccount, { fee: await server.fetchBaseFee(), networkPassphrase })
+    const transaction = new TransactionBuilder(sourceAccount, { fee: String(await server.fetchBaseFee()), networkPassphrase })
       .addOperation(Operation.createAccount({ destination: stellarAddress, startingBalance: "1" }))
       .setTimeout(30).build();
     transaction.sign(source);
