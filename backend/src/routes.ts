@@ -73,6 +73,10 @@ import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
+// Wallet
+import { GET as walletBalanceGet } from "./api/wallet/balance/route";
+import { GET as walletTransactionsGet } from "./api/wallet/transactions/route";
+
 export const apiRouter = Router();
 
 // Gifts routes
@@ -90,6 +94,13 @@ apiRouter.get(
 apiRouter.get(
   "/api/dashboard/stats",
   makeExpressHandler(dashboardStatsGet),
+);
+
+// Wallet routes
+apiRouter.get("/api/wallet/balance", makeExpressHandler(walletBalanceGet));
+apiRouter.get(
+  "/api/wallet/transactions",
+  makeExpressHandler(walletTransactionsGet),
 );
 
 // Authentication routes
