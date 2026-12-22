@@ -4,7 +4,7 @@ import {
   isStripeConfigured,
   StripeConfigurationError,
   StripeServiceError,
-} from "../../../src/server/services/stripeService";
+} from "@/server/services/stripeService";
 
 function mockClient() {
   return {
@@ -97,7 +97,7 @@ describe("stripeService", () => {
     await service.createCheckoutSession({
       amountInMinorUnits: 5000,
       currency: "usd",
-      successUrl: "https://zendvo.example/gifts/success",
+      successUrl: "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}",
       cancelUrl: "https://zendvo.example/gifts/cancel",
       giftId: "gift-2",
       customerEmail: "sender@example.com",
@@ -116,6 +116,8 @@ describe("stripeService", () => {
             }),
           }),
         ],
+        success_url:
+          "https://zendvo.example/gifts/success/{CHECKOUT_SESSION_ID}",
         metadata: { giftId: "gift-2" },
       }),
       undefined,

@@ -150,7 +150,9 @@ function validateUrl(value: string, field: string): string {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new StripeServiceError(`${field} must use http or https.`);
   }
-  return url.toString();
+  return url
+    .toString()
+    .replaceAll("%7BCHECKOUT_SESSION_ID%7D", "{CHECKOUT_SESSION_ID}");
 }
 
 function requestOptions(idempotencyKey?: string): Stripe.RequestOptions | undefined {
