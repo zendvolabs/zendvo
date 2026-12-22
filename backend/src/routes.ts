@@ -76,6 +76,9 @@ import {
   validateRequestSignature,
 } from "./lib/middleware/signature_validator";
 
+// Transactions
+import { POST as transactionSubmitPost } from "./api/transactions/submit";
+
 // Dashboard
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
@@ -91,6 +94,12 @@ apiRouter.post(
   makeExpressHandler(giftAppreciatePost),
 );
 apiRouter.post("/api/gifts/appreciate", makeExpressHandler(giftAppreciatePost));
+
+// Transaction routes
+apiRouter.post(
+  "/api/transactions/submit",
+  makeExpressHandler(transactionSubmitPost),
+);
 
 // Dashboard routes
 apiRouter.get(
