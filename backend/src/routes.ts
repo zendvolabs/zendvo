@@ -71,10 +71,7 @@ import { POST as uploadImagePost } from "./api/upload/image/route";
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { POST as walletRegisterPost } from "./api/wallet/register/route";
 import { POST as walletActivatePost } from "./api/wallet/activate/route";
-import {
-  useSubmittedStellarAddressForSignature,
-  validateRequestSignature,
-} from "./lib/middleware/signature_validator";
+import { useSubmittedStellarAddressForSignature } from "./lib/middleware/signature_validator";
 
 // Transactions
 import { POST as transactionSubmitPost } from "./api/transactions/submit";
