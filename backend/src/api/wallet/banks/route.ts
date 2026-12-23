@@ -13,6 +13,10 @@ import {
   validateEncryptionConfig,
 } from "@/lib/bank-encryption";
 
+function hasSecureJwtSecret(): boolean {
+  return Boolean(process.env.JWT_SECRET?.trim());
+}
+
 const optionalCode = (schema: z.ZodString) =>
   z.union([schema, z.literal("")]).optional().transform((value) => value || undefined);
 
@@ -39,6 +43,9 @@ function isUniqueViolation(error: unknown): boolean {
 
 export async function POST(request: NextRequest) {
   try {
+    if (!hasSecureJwtSecret()) {
+      return createProblemDetails("about:blank", "Internal Server Error", 500, "Authentication is not configured");
+    }
     const payload = await getAuthPayload(request);
     if (!payload?.userId) {
       return createProblemDetails("about:blank", "Unauthorized", 401, "Unauthorized");
@@ -153,6 +160,9 @@ export async function DELETE(
   context?: { params?: Promise<{ id?: string }> },
 ) {
   try {
+    if (!hasSecureJwtSecret()) {
+      return createProblemDetails("about:blank", "Internal Server Error", 500, "Authentication is not configured");
+    }
     const payload = await getAuthPayload(request);
     if (!payload?.userId) {
       return createProblemDetails("about:blank", "Unauthorized", 401, "Unauthorized");
