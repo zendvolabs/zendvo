@@ -22,12 +22,21 @@ describe("DELETE /api/wallet/banks/:id", () => {
   let errorSpy: jest.SpyInstance;
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.JWT_SECRET = "test-only-jwt-secret";
     __mock.where.mockReturnValue({ returning: __mock.returning });
     __mock.returning.mockResolvedValue([{ id: ACCOUNT_ID }]);
     auth.mockResolvedValue({ userId: "user-1" });
     errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
   });
   afterEach(() => errorSpy.mockRestore());
+
+  it("fails closed when the JWT signing secret is not configured", async () => {
+    delete process.env.JWT_SECRET;
+    const res = await DELETE(request(), context());
+    expect(res.status).toBe(500);
+    expect(auth).not.toHaveBeenCalled();
+    expect(__mock.del).not.toHaveBeenCalled();
+  });
 
   it("requires authentication", async () => {
     auth.mockResolvedValue(null);
