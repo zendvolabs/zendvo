@@ -85,3 +85,12 @@ BANK_ACCOUNT_FINGERPRINT_KEY=<64 hex chars>
 
 - Changing `BANK_ACCOUNT_FINGERPRINT_KEY` invalidates duplicate detection for existing rows; treat it as a re-index, not a routine rotation.
 - Never log or commit these values.
+
+## Stripe Payments (Gift Funding)
+
+The backend Stripe service reads these server-only values:
+
+- `STRIPE_SECRET_KEY` - Stripe secret or restricted key used to create payment intents and checkout sessions
+- `STRIPE_WEBHOOK_SECRET` - Signing secret used to verify Stripe webhook events
+
+If either value is missing, the matching service call fails with a clear configuration error and no payment request is sent.

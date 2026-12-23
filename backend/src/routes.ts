@@ -68,6 +68,15 @@ import { POST as uploadImagePost } from "./api/upload/image/route";
 
 // Gifts
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
+import { POST as walletRegisterPost } from "./api/wallet/register/route";
+import { POST as walletActivatePost } from "./api/wallet/activate/route";
+import {
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+} from "./lib/middleware/signature_validator";
+
+// Transactions
+import { POST as transactionSubmitPost } from "./api/transactions/submit";
 
 // Dashboard
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
@@ -75,6 +84,9 @@ import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
 // Webhooks
 import { POST as sep24WebhookPost } from "./api/webhooks/sep24/route";
+
+// Wallet
+import { POST as walletTrustlineUsdcPost } from "./api/wallet/trustline";
 
 export const apiRouter = Router();
 
@@ -84,6 +96,12 @@ apiRouter.post(
   makeExpressHandler(giftAppreciatePost),
 );
 apiRouter.post("/api/gifts/appreciate", makeExpressHandler(giftAppreciatePost));
+
+// Transaction routes
+apiRouter.post(
+  "/api/transactions/submit",
+  makeExpressHandler(transactionSubmitPost),
+);
 
 // Dashboard routes
 apiRouter.get(
@@ -141,11 +159,27 @@ apiRouter.post(
 // Users routes
 apiRouter.get("/api/users/resolve", makeExpressHandler(resolveRecipientGet));
 
+// Wallet routes
+apiRouter.post(
+  "/api/wallet/register",
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+  makeExpressHandler(walletRegisterPost),
+);
+apiRouter.post("/api/wallet/activate", makeExpressHandler(walletActivatePost));
+
 // Upload routes
 apiRouter.post(
   "/api/upload/image",
   limitUploadSize,
   makeExpressHandler(uploadImagePost),
+);
+
+// Wallet routes
+apiRouter.post(
+  "/api/wallet/trustline/usdc",
+  validateRequestSignature,
+  makeExpressHandler(walletTrustlineUsdcPost),
 );
 
 // Webhook routes
