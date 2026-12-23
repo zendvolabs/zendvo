@@ -83,6 +83,10 @@ import { POST as transactionSubmitPost } from "./api/transactions/submit";
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
+// Savings
+import { GET as savingsDashboardGet } from "./api/savings/dashboard/route";
+import { POST as savingsTrustlinePost } from "./api/savings/trustline/route";
+
 // Wallet
 import { POST as walletTrustlineUsdcPost } from "./api/wallet/trustline";
 
@@ -171,6 +175,14 @@ apiRouter.post(
   "/api/upload/image",
   limitUploadSize,
   makeExpressHandler(uploadImagePost),
+);
+
+// Savings routes
+apiRouter.get("/api/savings/dashboard", makeExpressHandler(savingsDashboardGet));
+apiRouter.post(
+  "/api/savings/trustline",
+  validateRequestSignature,
+  makeExpressHandler(savingsTrustlinePost),
 );
 
 // Wallet routes
