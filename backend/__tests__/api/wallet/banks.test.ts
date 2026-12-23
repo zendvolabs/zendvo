@@ -45,6 +45,7 @@ describe("POST /api/wallet/banks", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.JWT_SECRET = "test-only-jwt-secret";
     process.env.BANK_ACCOUNT_ENCRYPTION_KEY = ENC_KEY;
     process.env.BANK_ACCOUNT_FINGERPRINT_KEY = FP_KEY;
     delete process.env.BANK_ACCOUNT_ENCRYPTION_KEY_VERSION;
@@ -64,6 +65,14 @@ describe("POST /api/wallet/banks", () => {
   afterEach(() => {
     errorSpy.mockRestore();
     process.env = { ...originalEnv };
+  });
+
+  it("fails closed when the JWT signing secret is not configured", async () => {
+    delete process.env.JWT_SECRET;
+    const res = await POST(request(validBody));
+    expect(res.status).toBe(500);
+    expect(auth).not.toHaveBeenCalled();
+    expect(__mock.insert).not.toHaveBeenCalled();
   });
 
   it("rejects unauthenticated requests", async () => {
