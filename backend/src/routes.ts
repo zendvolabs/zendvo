@@ -1,6 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { makeExpressHandler } from "./adapter";
-import { validateRequestSignature } from "./lib/middleware/signature_validator";
 
 // Streaming middleware to limit upload request size to 10MB without relying solely on Content-Length
 const limitUploadSize = (req: Request, res: Response, next: NextFunction) => {
@@ -84,6 +83,8 @@ import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
 // Wallet
+import { GET as walletBalanceGet } from "./api/wallet/balance/route";
+import { GET as walletTransactionsGet } from "./api/wallet/transactions/route";
 import { POST as walletTrustlineUsdcPost } from "./api/wallet/trustline";
 
 export const apiRouter = Router();
@@ -109,6 +110,13 @@ apiRouter.get(
 apiRouter.get(
   "/api/dashboard/stats",
   makeExpressHandler(dashboardStatsGet),
+);
+
+// Wallet routes
+apiRouter.get("/api/wallet/balance", makeExpressHandler(walletBalanceGet));
+apiRouter.get(
+  "/api/wallet/transactions",
+  makeExpressHandler(walletTransactionsGet),
 );
 
 // Authentication routes
