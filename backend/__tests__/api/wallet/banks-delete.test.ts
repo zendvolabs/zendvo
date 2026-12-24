@@ -59,6 +59,7 @@ describe("DELETE /api/wallet/banks/:id", () => {
     const { sql, params } = new PgDialect().sqlToQuery(__mock.where.mock.calls[0][0]);
     expect(sql).toContain('"bank_accounts"."id" = $1');
     expect(sql).toContain('"bank_accounts"."user_id" = $2');
+    expect(sql).toMatch(/\\sAND\\s/);
     expect(params).toEqual([ACCOUNT_ID, "user-1"]);
   });
 
