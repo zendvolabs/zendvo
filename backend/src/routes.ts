@@ -71,10 +71,7 @@ import { POST as uploadImagePost } from "./api/upload/image/route";
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { POST as walletRegisterPost } from "./api/wallet/register/route";
 import { POST as walletActivatePost } from "./api/wallet/activate/route";
-import {
-  useSubmittedStellarAddressForSignature,
-  validateRequestSignature,
-} from "./lib/middleware/signature_validator";
+import { useSubmittedStellarAddressForSignature } from "./lib/middleware/signature_validator";
 
 // Transactions
 import { POST as transactionSubmitPost } from "./api/transactions/submit";
@@ -85,6 +82,7 @@ import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
 // Wallet
 import { POST as walletTrustlineUsdcPost } from "./api/wallet/trustline";
+import { DELETE as bankAccountDelete, POST as linkBankAccountPost } from "./api/wallet/banks/route";
 
 export const apiRouter = Router();
 
@@ -179,3 +177,7 @@ apiRouter.post(
   validateRequestSignature,
   makeExpressHandler(walletTrustlineUsdcPost),
 );
+
+// Bank account routes
+apiRouter.post("/api/wallet/banks", makeExpressHandler(linkBankAccountPost));
+apiRouter.delete("/api/wallet/banks/:id", makeExpressHandler(bankAccountDelete));
