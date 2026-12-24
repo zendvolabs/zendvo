@@ -92,6 +92,19 @@ describe("POST /api/wallet/banks", () => {
     expect(__mock.insert).not.toHaveBeenCalled();
   });
 
+  it("rejects unassigned country and currency codes", async () => {
+    expect((await POST(request({ ...validBody, country: "ZZ" }))).status).toBe(400);
+    expect((await POST(request({ ...validBody, currency: "ZZZ" }))).status).toBe(400);
+    expect(__mock.insert).not.toHaveBeenCalled();
+  });
+
+  it("rejects request bodies larger than 16KB before JSON validation", async () => {
+    const oversized = JSON.stringify({ ...validBody, bankName: "x".repeat(17 * 1024) });
+    const res = await POST(request(oversized, true));
+    expect(res.status).toBe(413);
+    expect(__mock.insert).not.toHaveBeenCalled();
+  });
+
   it("stores encrypted account details and returns only an allow-listed response", async () => {
     const res = await POST(request(validBody));
     expect(res.status).toBe(201);
