@@ -17,6 +17,56 @@ function hasSecureJwtSecret(): boolean {
   return Boolean(process.env.JWT_SECRET?.trim());
 }
 
+const MAX_BANK_REQUEST_BYTES = 16 * 1024;
+const ISO_3166_ALPHA2 = new Set(
+  "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW".split(" "),
+);
+
+async function readBoundedJson(request: NextRequest): Promise<
+  { ok: true; body: unknown } | { ok: false; tooLarge: boolean }
+> {
+  const declaredLength = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BANK_REQUEST_BYTES) {
+    return { ok: false, tooLarge: true };
+  }
+  if (!request.body) return { ok: false, tooLarge: false };
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BANK_REQUEST_BYTES) {
+        await reader.cancel();
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, body: JSON.parse(new TextDecoder().decode(bytes)) };
+  } catch {
+    return { ok: false, tooLarge: false };
+  }
+}
+
+function isAssignedCurrencyCode(value: string): boolean {
+  const intl = Intl as unknown as { supportedValuesOf?: (key: "currency") => string[] };
+  return Boolean(intl.supportedValuesOf?.("currency").includes(value));
+}
+
 const optionalCode = (schema: z.ZodString) =>
   z.union([schema, z.literal("")]).optional().transform((value) => value || undefined);
 
@@ -29,8 +79,8 @@ const linkBankAccountSchema = z.object({
       const length = normalizeAccountNumber(value).length;
       return length >= 4 && length <= 34;
     }, { message: "Account number must be between 4 and 34 characters" }),
-  country: z.string().trim().regex(/^[A-Za-z]{2}$/, "Country must be an ISO 3166-1 alpha-2 code").transform((v) => v.toUpperCase()),
-  currency: z.string().trim().regex(/^[A-Za-z]{3}$/, "Currency must be an ISO 4217 code").transform((v) => v.toUpperCase()),
+  country: z.string().trim().transform((v) => v.toUpperCase()).refine((v) => ISO_3166_ALPHA2.has(v), "Country must be an assigned ISO 3166-1 alpha-2 code"),
+  currency: z.string().trim().transform((v) => v.toUpperCase()).refine(isAssignedCurrencyCode, "Currency must be an assigned ISO 4217 code"),
   swiftBic: optionalCode(z.string().trim().regex(/^[A-Za-z]{4}[A-Za-z]{2}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?$/, "Invalid SWIFT/BIC code")).transform((v) => v?.toUpperCase()),
   sortCode: optionalCode(z.string().trim().regex(/^\d{2}-?\d{2}-?\d{2}$/, "Sort code must be 6 digits")).transform((v) => v?.replace(/-/g, "")),
   bankCode: optionalCode(z.string().trim().regex(/^[A-Za-z0-9]{2,20}$/, "Invalid bank code")),
@@ -51,14 +101,14 @@ export async function POST(request: NextRequest) {
       return createProblemDetails("about:blank", "Unauthorized", 401, "Unauthorized");
     }
 
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return createProblemDetails("about:blank", "Bad Request", 400, "Invalid JSON body");
+    const boundedBody = await readBoundedJson(request);
+    if (!boundedBody.ok) {
+      return boundedBody.tooLarge
+        ? createProblemDetails("about:blank", "Payload Too Large", 413, "Request body exceeds the 16KB limit")
+        : createProblemDetails("about:blank", "Bad Request", 400, "Invalid JSON body");
     }
 
-    const parsed = linkBankAccountSchema.safeParse(body);
+    const parsed = linkBankAccountSchema.safeParse(boundedBody.body);
     if (!parsed.success) {
       return createProblemDetails(
         "about:blank", "Bad Request", 400, "Invalid input data", undefined,
