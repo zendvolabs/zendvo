@@ -91,12 +91,33 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    if (
+      !isNaN(rawPage) &&
+      (!Number.isFinite(rawPage) || !Number.isSafeInteger(rawPage))
+    ) {
+      return createProblemDetails(
+        "about:blank",
+        "Bad Request",
+        400,
+        "Invalid page. Must be a safe positive integer.",
+      );
+    }
+
     const page = isNaN(rawPage) || rawPage < 1 ? DEFAULT_PAGE : rawPage;
     const limit =
       isNaN(rawLimit) || rawLimit < 1
         ? DEFAULT_LIMIT
         : Math.min(rawLimit, MAX_LIMIT);
     const offset = (page - 1) * limit;
+
+    if (!Number.isSafeInteger(offset)) {
+      return createProblemDetails(
+        "about:blank",
+        "Bad Request",
+        400,
+        "Invalid page. The requested offset is too large.",
+      );
+    }
 
     const conditions = [eq(transactions.userId, authPayload.userId)];
 
@@ -147,7 +168,7 @@ export async function GET(request: NextRequest) {
         })
         .from(transactions)
         .where(whereClause)
-        .orderBy(desc(transactions.createdAt))
+        .orderBy(desc(transactions.createdAt), desc(transactions.id))
         .limit(limit)
         .offset(offset),
     ]);
