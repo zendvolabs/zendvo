@@ -1,6 +1,9 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { makeExpressHandler } from "./adapter";
-import { validateRequestSignature } from "./lib/middleware/signature_validator";
+import {
+  useSubmittedStellarAddressForSignature,
+  validateRequestSignature,
+} from "./lib/middleware/signature_validator";
 
 // Streaming middleware to limit upload request size to 10MB without relying solely on Content-Length
 const limitUploadSize = (req: Request, res: Response, next: NextFunction) => {
@@ -71,10 +74,8 @@ import { POST as uploadImagePost } from "./api/upload/image/route";
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { POST as walletRegisterPost } from "./api/wallet/register/route";
 import { POST as walletActivatePost } from "./api/wallet/activate/route";
-import {
-  useSubmittedStellarAddressForSignature,
-  validateRequestSignature,
-} from "./lib/middleware/signature_validator";
+import { POST as walletDepositPost } from "@/api/wallet/deposit/route";
+import { POST as walletWithdrawPost } from "@/api/wallet/withdraw/route";
 
 // Transactions
 import { POST as transactionSubmitPost } from "./api/transactions/submit";
@@ -178,4 +179,14 @@ apiRouter.post(
   "/api/wallet/trustline/usdc",
   validateRequestSignature,
   makeExpressHandler(walletTrustlineUsdcPost),
+);
+apiRouter.post(
+  "/api/wallet/deposit",
+  validateRequestSignature,
+  makeExpressHandler(walletDepositPost),
+);
+apiRouter.post(
+  "/api/wallet/withdraw",
+  validateRequestSignature,
+  makeExpressHandler(walletWithdrawPost),
 );
