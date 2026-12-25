@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { and, eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { transactions } from "@/lib/db/schema";
 import { getAuthPayload } from "@/lib/auth-session";
@@ -33,10 +34,34 @@ export interface SubmitRouteDependencies {
   }) => Promise<void>;
 }
 
-/** Records a submission in `transactions`; resubmits of the same hash are ignored. */
+/**
+ * Records a submission in `transactions`. If a pending prepared transaction
+ * with the same hash already belongs to the user, its status is updated in
+ * place so its original type, amount, currency, and reference are preserved.
+ * Resubmits of an already-recorded hash from another path are ignored.
+ */
 async function logSubmission(
   row: Parameters<SubmitRouteDependencies["logSubmission"]>[0],
 ): Promise<void> {
+  const updated = await db
+    .update(transactions)
+    .set({
+      status: row.status,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(transactions.blockchainTxHash, row.blockchainTxHash),
+        eq(transactions.userId, row.userId),
+        eq(transactions.status, "pending"),
+      ),
+    )
+    .returning({ id: transactions.id });
+
+  if (updated.length > 0) {
+    return;
+  }
+
   await db
     .insert(transactions)
     .values({

@@ -9,17 +9,53 @@ import {
   SorobanError,
   prepareSavingsWithdrawalTransaction,
 } from "@/lib/soroban";
-import { getStellarConfig } from "@/lib/stellar/transaction_builder";
+import {
+  getStellarConfig,
+  normalizeStellarAmount,
+  toStroops,
+} from "@/lib/stellar/transaction_builder";
+
+const amountSchema = z
+  .union([
+    z.string().trim().min(1, "amount is required"),
+    z.number().finite().positive("amount must be positive"),
+  ])
+  .transform((val, ctx) => {
+    let canonical: string;
+    try {
+      canonical = normalizeStellarAmount(val);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          err instanceof Error
+            ? err.message
+            : "amount must be a positive decimal with at most 7 decimal places",
+      });
+      return z.NEVER;
+    }
+
+    const numeric = Number(canonical);
+    if (
+      !Number.isFinite(numeric) ||
+      toStroops(numeric) !== toStroops(canonical)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "amount cannot be represented with exact 7-decimal precision",
+      });
+      return z.NEVER;
+    }
+
+    return { canonical, numeric };
+  });
 
 const withdrawSchema = z.object({
   /**
    * Amount to withdraw, e.g. "5" or 5.5.
    * Must be a positive number with at most 7 decimal places.
    */
-  amount: z.union([
-    z.string().trim().min(1, "amount is required"),
-    z.number().finite().positive("amount must be positive"),
-  ]),
+  amount: amountSchema,
   /**
    * Asset code being withdrawn. Defaults to the configured USDC asset code.
    * Must be 1–12 characters.
@@ -27,13 +63,13 @@ const withdrawSchema = z.object({
   asset: z.string().trim().min(1).max(12).optional(),
   /**
    * Destination Stellar public key to receive the withdrawal.
-   * When omitted the caller's registered stellar_address is used as source
-   * and destination (self-withdrawal from vault).
+   * The savings contract only withdraws back to the caller's registered
+   * stellar_address; supplying a different destination is rejected.
    */
   destination: z.string().trim().min(1).optional(),
   /**
-   * Optional vault / savings contract override. When omitted the env-configured
-   * STELLAR_SAVINGS_CONTRACT_ID is used.
+   * Optional vault / savings contract override. Must match the user's bound
+   * vault contract or the env-configured STELLAR_SAVINGS_CONTRACT_ID.
    */
   vaultContractId: z.string().trim().min(1).optional(),
   /** Optional free-text memo / reference stored with the pending transaction. */
@@ -78,11 +114,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
   const { amount, asset, destination, vaultContractId, reference } =
     parsed.data;
-  const currency = asset ?? getStellarConfig().usdcAssetCode;
+  const stellarConfig = getStellarConfig();
+  const configuredAsset = stellarConfig.usdcAssetCode;
+  if (asset !== undefined && asset.toUpperCase() !== configuredAsset.toUpperCase()) {
+    return createProblemDetails(
+      "about:blank",
+      "Bad Request",
+      400,
+      `Unsupported asset "${asset}". This savings vault only supports ${configuredAsset}.`,
+    );
+  }
+  const currency = configuredAsset;
 
-  // ── 3. Resolve user's Stellar address ─────────────────────────────────────
+  // ── 3. Resolve user's Stellar address & authorized vault ──────────────────
   const [userRow] = await db
-    .select({ stellarAddress: users.stellarAddress })
+    .select({
+      stellarAddress: users.stellarAddress,
+      vaultContractId: users.vaultContractId,
+    })
     .from(users)
     .where(eq(users.id, userId));
 
@@ -95,7 +144,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
-  // Validate destination if provided
+  // Validate destination if provided — the savings contract only transfers
+  // withdrawn funds back to the caller's registered stellar_address.
   if (destination !== undefined) {
     const { StrKey } = await import("@stellar/stellar-sdk");
     if (!StrKey.isValidEd25519PublicKey(destination)) {
@@ -106,19 +156,44 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         "destination must be a valid Stellar public key.",
       );
     }
+    if (destination !== userRow.stellarAddress) {
+      return createProblemDetails(
+        "about:blank",
+        "Bad Request",
+        400,
+        "Withdrawals can only be sent to your registered Stellar address.",
+      );
+    }
+  }
+
+  const authorizedContractId =
+    userRow.vaultContractId ?? stellarConfig.savingsContractId;
+  if (
+    vaultContractId !== undefined &&
+    authorizedContractId !== null &&
+    vaultContractId !== authorizedContractId
+  ) {
+    return createProblemDetails(
+      "about:blank",
+      "Bad Request",
+      400,
+      "vaultContractId does not match the authorized savings vault.",
+    );
   }
 
   // ── 4. Build unsigned Soroban transaction ─────────────────────────────────
   let xdr: string;
+  let txHash: string;
   let networkPassphrase: string;
   try {
     const tx = await prepareSavingsWithdrawalTransaction({
       userPublicKey: userRow.stellarAddress,
-      amount,
-      contractId: vaultContractId,
+      amount: amount.canonical,
+      contractId: authorizedContractId ?? undefined,
     });
     xdr = tx.toXDR();
-    networkPassphrase = getStellarConfig().networkPassphrase;
+    txHash = tx.hash().toString("hex");
+    networkPassphrase = stellarConfig.networkPassphrase;
   } catch (error) {
     if (error instanceof SorobanError) {
       return createProblemDetails(
@@ -146,10 +221,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       userId,
       type: "withdrawal",
       status: "pending",
-      amount: Number(amount),
+      amount: amount.numeric,
       currency,
       reference: reference ?? null,
       provider: "soroban",
+      blockchainTxHash: txHash,
     })
     .returning({ id: transactions.id });
 
@@ -160,8 +236,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       xdr,
       networkPassphrase,
       currency,
-      amount: Number(amount),
-      destination: destination ?? userRow.stellarAddress,
+      amount: amount.numeric,
+      destination: userRow.stellarAddress,
       pendingTransactionId: pending?.id ?? null,
     },
     { status: 200 },

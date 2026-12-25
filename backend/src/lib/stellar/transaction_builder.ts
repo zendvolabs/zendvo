@@ -134,12 +134,36 @@ export function assertValidContractId(
   return contractId;
 }
 
+function numberToPlainDecimal(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error("Amount must be a positive decimal number");
+  }
+  const str = value.toString();
+  if (!/[eE]/.test(str)) {
+    return str;
+  }
+  const [coefficient, expPart] = str.toLowerCase().split("e");
+  const exponent = Number(expPart);
+  const [intPart, fracPart = ""] = coefficient.split(".");
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart.length + exponent;
+
+  if (decimalPos <= 0) {
+    return `0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
 /**
  * Validates a positive Stellar amount and normalizes it to a plain decimal
  * string with at most 7 decimal places. Stellar assets use 7 decimal places.
  */
 export function normalizeStellarAmount(amount: string | number): string {
-  const raw = typeof amount === "number" ? amount.toString() : amount.trim();
+  const raw =
+    typeof amount === "number" ? numberToPlainDecimal(amount) : amount.trim();
   if (!/^\d+(\.\d+)?$/.test(raw)) {
     throw new Error("Amount must be a positive decimal number");
   }

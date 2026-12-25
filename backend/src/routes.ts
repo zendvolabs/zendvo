@@ -74,8 +74,8 @@ import { POST as uploadImagePost } from "./api/upload/image/route";
 import { POST as giftAppreciatePost } from "./api/gifts/appreciate/route";
 import { POST as walletRegisterPost } from "./api/wallet/register/route";
 import { POST as walletActivatePost } from "./api/wallet/activate/route";
-import { POST as walletDepositPost } from "./api/wallet/deposit/route";
-import { POST as walletWithdrawPost } from "./api/wallet/withdraw/route";
+import { POST as walletDepositPost } from "@/api/wallet/deposit/route";
+import { POST as walletWithdrawPost } from "@/api/wallet/withdraw/route";
 
 // Transactions
 import { POST as transactionSubmitPost } from "./api/transactions/submit";
