@@ -91,9 +91,10 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const pageParam = searchParams.get("page");
     if (
-      !isNaN(rawPage) &&
-      (!Number.isFinite(rawPage) || !Number.isSafeInteger(rawPage))
+      pageParam !== null &&
+      (!/^\d+$/.test(pageParam) || Number(pageParam) > Number.MAX_SAFE_INTEGER)
     ) {
       return createProblemDetails(
         "about:blank",
