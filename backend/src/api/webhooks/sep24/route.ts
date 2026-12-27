@@ -85,7 +85,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
 
       try {
-        await enqueueSep24WebhookRetry(event);
+        // Queue the original payload so the retry parser can recover every
+        // field (snake_case/camelCase) without losing data on normalisation.
+        await enqueueSep24WebhookRetry(event.raw);
       } catch (queueError) {
         console.error(
           "[SEP24_WEBHOOK_QUEUE_ERROR]",
