@@ -41,9 +41,13 @@ export async function register() {
       const { runTransactionVerifierCron } = await import(
         "@/jobs/transaction_verifier"
       );
+      const { startWebhookRetryJob } = await import(
+        "@/server/jobs/processWebhookRetries"
+      );
 
       startGiftReleaseJob();
       runTransactionVerifierCron();
+      startWebhookRetryJob();
       console.log("🚀 Scheduled Gift Release Cron Job successfully running.");
       console.log("🚀 Scheduled Transaction Verifier Cron Job successfully running.");
     } catch (cronError) {
