@@ -82,13 +82,7 @@ import { POST as transactionSubmitPost } from "./api/transactions/submit";
 import { GET as dashboardGiftsGet } from "./api/dashboard/gifts/route";
 import { GET as dashboardStatsGet } from "./api/dashboard/stats/route";
 
-// Webhooks
-import { POST as sep24WebhookPost } from "./api/webhooks/sep24/route";
 
-// Wallet
-import { GET as walletBalanceGet } from "./api/wallet/balance/route";
-import { GET as walletTransactionsGet } from "./api/wallet/transactions/route";
-import { POST as walletTrustlineUsdcPost } from "./api/wallet/trustline";
 
 export const apiRouter = Router();
 
@@ -99,30 +93,7 @@ apiRouter.post(
 );
 apiRouter.post("/api/gifts/appreciate", makeExpressHandler(giftAppreciatePost));
 
-// Transaction routes
-apiRouter.post(
-  "/api/transactions/submit",
-  makeExpressHandler(transactionSubmitPost),
-);
 
-// Dashboard routes
-apiRouter.get(
-  "/api/dashboard/gifts",
-  makeExpressHandler(dashboardGiftsGet),
-);
-apiRouter.get(
-  "/api/dashboard/stats",
-  makeExpressHandler(dashboardStatsGet),
-);
-
-// Wallet routes
-apiRouter.get("/api/wallet/balance", makeExpressHandler(walletBalanceGet));
-apiRouter.get(
-  "/api/wallet/transactions",
-  makeExpressHandler(walletTransactionsGet),
-);
-
-// Authentication routes
 apiRouter.post("/api/auth", makeExpressHandler(authPost));
 apiRouter.post("/api/auth/action-otp/send", makeExpressHandler(actionOtpPost));
 apiRouter.post("/api/auth/action-otp", makeExpressHandler(actionOtpPost));
