@@ -36,6 +36,12 @@ const SIGNATURE_WINDOW_SECONDS = 300; // 5 minutes
 const MAX_REGISTRATION_BODY_BYTES = 8 * 1024;
 const NONCE_RETENTION_SECONDS = SIGNATURE_WINDOW_SECONDS * 2 + 1;
 
+function sendProblem(res: Response, status: number, detail: string): void {
+  const title = status === 400 ? "Bad Request" : status === 413 ? "Payload Too Large" : status >= 500 ? "Internal Server Error" : "Unauthorized";
+  res.setHeader?.("Content-Type", "application/problem+json");
+  res.status(status).json({ type: "about:blank", title, status, detail, error: detail });
+}
+
 class RequestBodyTooLargeError extends Error {}
 
 function isFreshTimestamp(timestamp: number): boolean {
@@ -185,41 +191,41 @@ export async function validateRequestSignature(
     const timestampHeader = req.header("x-timestamp");
 
     if (!signatureHeader) {
-      res.status(401).json({ error: "Missing X-Signature header" });
+      sendProblem(res, 401, "Missing X-Signature header");
       return;
     }
     if (!timestampHeader) {
-      res.status(401).json({ error: "Missing X-Timestamp header" });
+      sendProblem(res, 401, "Missing X-Timestamp header");
       return;
     }
 
     const timestamp = Number(timestampHeader);
     if (!Number.isFinite(timestamp)) {
-      res.status(400).json({ error: "Invalid X-Timestamp value" });
+      sendProblem(res, 400, "Invalid X-Timestamp value");
       return;
     }
 
     // ── 2. Timestamp freshness (also blocks stale/expired signatures) ──────
     if (!isFreshTimestamp(timestamp)) {
-      res.status(401).json({ error: "Request timestamp expired" });
+      sendProblem(res, 401, "Request timestamp expired");
       return;
     }
 
     // ── 3. Identify the caller via their access token ──────────────────────
     const authHeader = req.header("authorization");
     if (!authHeader) {
-      res.status(401).json({ error: "Unauthenticated request" });
+      sendProblem(res, 401, "Unauthenticated request");
       return;
     }
     const [scheme, token] = authHeader.split(" ");
     if (!token || scheme.toLowerCase() !== "bearer") {
-      res.status(401).json({ error: "Malformed Authorization header" });
+      sendProblem(res, 401, "Malformed Authorization header");
       return;
     }
 
     const authPayload = await verifyAccessToken(token);
     if (!authPayload) {
-      res.status(401).json({ error: "Invalid or expired access token" });
+      sendProblem(res, 401, "Invalid or expired access token");
       return;
     }
     const { userId } = authPayload;
@@ -239,7 +245,7 @@ export async function validateRequestSignature(
             );
     } catch (error) {
       if (error instanceof RequestBodyTooLargeError) {
-        res.status(413).json({ error: "Request body too large" });
+        sendProblem(res, 413, "Request body too large");
         return;
       }
       throw error;
@@ -250,9 +256,7 @@ export async function validateRequestSignature(
     if (usesSubmittedKey) {
       stellarAddress = getSubmittedStellarAddress(rawBody);
       if (!stellarAddress) {
-        res.status(400).json({
-          error: "Missing or invalid stellarAddress to verify signature",
-        });
+        sendProblem(res, 400, "Missing or invalid stellarAddress to verify signature");
         return;
       }
     } else {
@@ -263,20 +267,18 @@ export async function validateRequestSignature(
           .where(eq(users.id, userId));
         stellarAddress = row?.stellarAddress ?? null;
       } catch {
-        res.status(500).json({ error: "Internal error during key lookup" });
+        sendProblem(res, 500, "Internal error during key lookup");
         return;
       }
 
       if (!stellarAddress) {
-        res
-          .status(401)
-          .json({ error: "No Stellar public key on record for user" });
+        sendProblem(res, 401, "No Stellar public key on record for user");
         return;
       }
     }
 
     if (!isFreshTimestamp(timestamp)) {
-      res.status(401).json({ error: "Request timestamp expired" });
+      sendProblem(res, 401, "Request timestamp expired");
       return;
     }
 
@@ -291,7 +293,7 @@ export async function validateRequestSignature(
     try {
       signatureBuffer = Buffer.from(signatureHeader, "base64");
     } catch {
-      res.status(400).json({ error: "Malformed signature encoding" });
+      sendProblem(res, 400, "Malformed signature encoding");
       return;
     }
 
@@ -302,21 +304,19 @@ export async function validateRequestSignature(
         signatureBuffer,
       );
     } catch {
-      res.status(400).json({ error: "Signature verification failed" });
+      sendProblem(res, 400, "Signature verification failed");
       return;
     }
 
     if (!verified) {
-      res.status(401).json({ error: "Invalid signature" });
+      sendProblem(res, 401, "Invalid signature");
       return;
     }
 
     // ── 7. Replay protection ────────────────────────────────────────────────
     const nonce = `${userId}:${timestamp}:${sha256Hex(payloadBuffer)}:${sha256Hex(signatureBuffer)}`;
     if (nonceStore.has(nonce)) {
-      res
-        .status(401)
-        .json({ error: "Duplicate request detected (possible replay)" });
+      sendProblem(res, 401, "Duplicate request detected (possible replay)");
       return;
     }
     nonceStore.set(nonce, NONCE_RETENTION_SECONDS);
@@ -325,8 +325,6 @@ export async function validateRequestSignature(
     next();
   } catch (error) {
     console.error("[SIGNATURE_VALIDATOR_ERROR]", error);
-    res
-      .status(500)
-      .json({ error: "Internal error validating request signature" });
+    sendProblem(res, 500, "Internal error validating request signature");
   }
 }
